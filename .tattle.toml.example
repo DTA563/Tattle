@@ -1,6 +1,7 @@
 [workspace]
 allow_write_inside_cwd = true
 allow_temp_dir = true
+allowed_write_paths = []
 
 [sensitive_paths]
 deny_read = [
@@ -12,12 +13,33 @@ deny_read = [
   "~/.pypirc",
   "~/.netrc",
 ]
+allow_read = [
+  "**/.env.example",
+  "**/.env.sample",
+  "**/.env.template",
+]
 
 [network]
 allowed_hosts = [
   "registry.npmjs.org",
+  "*.npmjs.org",
   "pypi.org",
   "files.pythonhosted.org",
   "github.com",
 ]
+allowed_cidrs = []
 allow_loopback = false
+
+[processes]
+ignore_executables = []
+
+[env]
+sensitive_keys = [
+  "*_SECRET*",
+  "*_TOKEN*",
+  "*_API_KEY*",
+  "AWS_*",
+  "NPM_TOKEN",
+  "GITHUB_TOKEN",
+]
+allow_inherit = []
