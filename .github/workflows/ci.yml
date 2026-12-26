@@ -10,7 +10,7 @@ env:
 
 jobs:
   linux:
-    name: Linux (ptrace + unit tests)
+    name: Linux (ptrace + LD_PRELOAD + unit tests)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,18 +25,42 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run tests (including live Linux ptrace integration tests)
-        run: cargo test --verbose
+      - name: Build workspace (including libtattle_linux_env_preload.so)
+        run: cargo build --workspace
+
+      - name: Run tests (including live Linux ptrace, DNS, env, and blocking tests)
+        run: cargo test --workspace --verbose
 
       - name: Run overhead benchmark (release build)
         run: |
-          cargo build --release
+          cargo build --release --workspace
           ./benches/trace_overhead.sh ./target/release/tattle
 
+  macos:
+    name: macOS (DYLD interpose + unit tests)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build workspace (including libtattle_macos_preload.dylib)
+        run: cargo build --workspace
+
+      - name: Run tests (including live macOS interpose integration tests)
+        run: cargo test --workspace --verbose
+
   windows:
-    name: Windows (unit and pipeline tests)
+    name: Windows (IAT hook DLL + unit tests)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -48,7 +72,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run tests
-        run: cargo test --verbose
+      - name: Build workspace (including tattle_win_hook.dll)
+        run: cargo build --workspace
+
+      - name: Run tests (including live Windows IAT hook integration tests)
+        run: cargo test --workspace --verbose
