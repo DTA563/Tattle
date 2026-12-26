@@ -254,11 +254,7 @@ impl Policy {
             }
         }
 
-        if self.allowed_write_set.is_match(normalized_slash) {
-            return true;
-        }
-
-        false
+        self.allowed_write_set.is_match(normalized_slash)
     }
 
     fn is_allowed_host(&self, ip: IpAddr, hostname: Option<&str>) -> bool {
