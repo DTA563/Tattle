@@ -170,3 +170,103 @@ allow_loopback = false
         "stdout missing socket:\n{stdout}"
     );
 }
+
+#[test]
+fn traces_multithreaded_and_sigpipe_workload_without_deadlock() {
+    let workspace = TempDir::new().expect("workspace tempdir");
+    let json_out = workspace.path().join("trace.json");
+    let sarif_out = workspace.path().join("results.sarif");
+    let script = format!(
+        "{}/tests/fixtures/stress_threads.py",
+        env!("CARGO_MANIFEST_DIR")
+    );
+
+    let output = Command::cargo_bin("tattle")
+        .expect("tattle binary")
+        .current_dir(workspace.path())
+        .args([
+            "run",
+            "--json-out",
+            json_out.to_str().unwrap(),
+            "--sarif-out",
+            sarif_out.to_str().unwrap(),
+            "--",
+            "python3",
+            &script,
+        ])
+        .output()
+        .expect("run tattle");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "expected exit 0 on stress fixture\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    let json_body = std::fs::read_to_string(&json_out).expect("read json output");
+    let json_val: serde_json::Value = serde_json::from_str(&json_body).expect("valid JSON");
+    assert_eq!(json_val["schema_version"], "1.0");
+    assert!(json_val["child_process_count"].as_u64().unwrap_or(0) >= 8);
+
+    let sarif_body = std::fs::read_to_string(&sarif_out).expect("read sarif output");
+    let sarif_val: serde_json::Value = serde_json::from_str(&sarif_body).expect("valid SARIF");
+    assert_eq!(sarif_val["version"], "2.1.0");
+}
+
+#[test]
+fn correlates_dns_response_to_outbound_connect_hostname() {
+    let workspace = TempDir::new().expect("workspace tempdir");
+    let policy_path = workspace.path().join(".tattle.toml");
+    std::fs::write(
+        &policy_path,
+        r#"
+[workspace]
+allow_write_inside_cwd = true
+allow_temp_dir = true
+
+[network]
+allowed_hosts = ["github.com"]
+allow_loopback = false
+"#,
+    )
+    .expect("write policy");
+
+    let json_out = workspace.path().join("dns_trace.json");
+    let py_snippet = "import socket; info = socket.getaddrinfo('github.com', 443, type=socket.SOCK_STREAM)[0]; s = socket.create_connection(info[4][:2], timeout=10); s.close()";
+
+    let output = Command::cargo_bin("tattle")
+        .expect("tattle binary")
+        .current_dir(workspace.path())
+        .args([
+            "run",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "--strict",
+            "--json-out",
+            json_out.to_str().unwrap(),
+            "--",
+            "python3",
+            "-c",
+            py_snippet,
+        ])
+        .output()
+        .expect("run tattle");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "expected github.com connection to be DNS-correlated and ALLOWED\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("github.com"),
+        "stdout missing correlated hostname github.com:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("[ALLOWED]"),
+        "stdout missing [ALLOWED]:\n{stdout}"
+    );
+}

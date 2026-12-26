@@ -30,6 +30,11 @@ jobs:
       - name: Run tests (including live Linux ptrace integration tests)
         run: cargo test --verbose
 
+      - name: Run overhead benchmark (release build)
+        run: |
+          cargo build --release
+          ./benches/trace_overhead.sh ./target/release/tattle
+
   windows:
     name: Windows (unit and pipeline tests)
     runs-on: windows-latest
