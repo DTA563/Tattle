@@ -1,0 +1,23 @@
+[workspace]
+allow_write_inside_cwd = true
+allow_temp_dir = true
+
+[sensitive_paths]
+deny_read = [
+  "**/.env",
+  "**/.env.*",
+  "~/.ssh/**",
+  "~/.aws/**",
+  "~/.npmrc",
+  "~/.pypirc",
+  "~/.netrc",
+]
+
+[network]
+allowed_hosts = [
+  "registry.npmjs.org",
+  "pypi.org",
+  "files.pythonhosted.org",
+  "github.com",
+]
+allow_loopback = false
