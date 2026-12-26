@@ -49,3 +49,34 @@ pub struct RunArgs {
     #[arg(required = true, last = true)]
     pub cmd: Vec<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_run_command_with_flags() {
+        let cli = Cli::try_parse_from([
+            "tattle",
+            "run",
+            "--policy",
+            ".tattle.toml",
+            "--strict",
+            "--json-out",
+            "trace.json",
+            "--sarif-out",
+            "results.sarif",
+            "--",
+            "npm",
+            "install",
+        ])
+        .expect("parse should succeed");
+
+        let Commands::Run(args) = cli.command;
+        assert_eq!(args.policy, Some(PathBuf::from(".tattle.toml")));
+        assert!(args.strict);
+        assert_eq!(args.json_out, Some(PathBuf::from("trace.json")));
+        assert_eq!(args.sarif_out, Some(PathBuf::from("results.sarif")));
+        assert_eq!(args.cmd, vec!["npm", "install"]);
+    }
+}
