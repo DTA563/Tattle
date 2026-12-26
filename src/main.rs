@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::Parser;
 use tattle::cli::{Cli, Commands, RunArgs};
+use tattle::export::{json::write_json_report, sarif::write_sarif_report};
 use tattle::policy::Policy;
 use tattle::reporter::{count_flagged, render_terminal_report, ReportOptions};
 use tattle::tracer::{default_tracer, TracerConfig};
@@ -54,6 +55,22 @@ fn run_command(args: RunArgs) -> Result<i32> {
         &ReportOptions::for_terminal(args.strict, final_exit),
     );
     print!("{report}");
+
+    if let Some(json_path) = &args.json_out {
+        write_json_report(
+            json_path,
+            &summary,
+            &findings,
+            &cwd,
+            args.strict,
+            flagged,
+            final_exit,
+        )?;
+    }
+
+    if let Some(sarif_path) = &args.sarif_out {
+        write_sarif_report(sarif_path, &findings)?;
+    }
 
     Ok(final_exit)
 }

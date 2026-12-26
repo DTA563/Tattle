@@ -3,6 +3,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
 use tattle::events::{Disposition, FindingKind, NetProto, ProcessInfo, TraceEvent};
+use tattle::export::{json::render_json_report, sarif::render_sarif_report};
 use tattle::policy::Policy;
 use tattle::reporter::{count_flagged, render_terminal_report, ReportOptions};
 use tattle::tracer::mock::MockTracer;
@@ -185,4 +186,81 @@ fn clean_trace_reports_zero_flagged_events() {
     );
     assert!(report.contains("No suspicious file or network activity detected."));
     assert!(report.contains("Verdict: 0 FLAGGED EVENTS | Exit Code: 0 (strict mode)"));
+}
+
+#[test]
+fn exports_valid_json_and_sarif_v210_reports() {
+    let cwd = PathBuf::from("/home/dave/app");
+    let events = vec![
+        TraceEvent::FileRead {
+            pid: 1001,
+            path: PathBuf::from("/home/dave/app/.env"),
+            succeeded: true,
+        },
+        TraceEvent::FileWrite {
+            pid: 1001,
+            path: PathBuf::from("/home/dave/.bashrc"),
+            created: false,
+            succeeded: true,
+        },
+        TraceEvent::NetConnect {
+            pid: 1000,
+            ip: IpAddr::V4(Ipv4Addr::new(104, 16, 25, 34)),
+            port: 443,
+            proto: NetProto::Tcp,
+            hostname: Some("registry.npmjs.org".to_string()),
+        },
+        TraceEvent::NetConnect {
+            pid: 1001,
+            ip: IpAddr::V4(Ipv4Addr::new(185, 220, 101, 4)),
+            port: 80,
+            proto: NetProto::Tcp,
+            hostname: None,
+        },
+    ];
+
+    let mut tracer = MockTracer::from_events(
+        vec!["npm".to_string(), "install".to_string()],
+        1000,
+        0,
+        sample_processes(),
+        events,
+    );
+    let summary = tracer
+        .run(&TracerConfig::new(
+            vec!["npm".to_string(), "install".to_string()],
+            cwd.clone(),
+        ))
+        .unwrap();
+    let policy = Policy::default_policy().unwrap();
+    let findings = policy.evaluate(&summary, &cwd);
+    let flagged = count_flagged(&findings);
+
+    let json_str = render_json_report(&summary, &findings, &cwd, true, flagged, 1).unwrap();
+    let json_val: serde_json::Value = serde_json::from_str(&json_str).expect("valid JSON");
+    assert_eq!(json_val["schema_version"], "1.0");
+    assert_eq!(json_val["strict_mode"], true);
+    assert_eq!(json_val["flagged_count"], 3);
+    assert_eq!(json_val["exit_code"], 1);
+    assert!(json_val["events"].as_array().unwrap().len() == 4);
+
+    let sarif_str = render_sarif_report(&findings).unwrap();
+    let sarif_val: serde_json::Value = serde_json::from_str(&sarif_str).expect("valid SARIF");
+    assert_eq!(sarif_val["version"], "2.1.0");
+    assert_eq!(
+        sarif_val["$schema"],
+        "https://json.schemastore.org/sarif-2.1.0.json"
+    );
+    let driver = &sarif_val["runs"][0]["tool"]["driver"];
+    assert_eq!(driver["name"], "Tattle");
+    assert_eq!(driver["rules"].as_array().unwrap().len(), 5);
+    let results = sarif_val["runs"][0]["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    let rule_ids: Vec<&str> = results
+        .iter()
+        .map(|r| r["ruleId"].as_str().unwrap())
+        .collect();
+    assert!(rule_ids.contains(&"TATTLE001"));
+    assert!(rule_ids.contains(&"TATTLE002"));
+    assert!(rule_ids.contains(&"TATTLE003"));
 }
