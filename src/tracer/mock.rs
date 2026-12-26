@@ -29,10 +29,7 @@ impl MockTracer {
                 event,
             })
             .collect();
-        let child_process_count = processes
-            .keys()
-            .filter(|pid| **pid != root_pid)
-            .count();
+        let child_process_count = processes.keys().filter(|pid| **pid != root_pid).count();
 
         Self {
             summary: TraceSummary {
