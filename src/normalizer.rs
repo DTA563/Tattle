@@ -48,6 +48,12 @@ pub fn path_to_slash_string(path: &Path) -> String {
     }
 }
 
+/// Return true if `path` is a benign character device write sink (e.g. `/dev/null`).
+pub fn is_benign_device_write(path: &Path) -> bool {
+    let s = path_to_slash_string(path);
+    matches!(s.as_str(), "/dev/null" | "/dev/tty")
+}
+
 /// Return true if `path` is standard OS/runtime library read noise.
 ///
 /// Policy evaluation must check explicit `deny_read` patterns BEFORE calling this
@@ -154,6 +160,8 @@ mod tests {
         assert!(is_system_noise_read(Path::new("/dev/urandom")));
         assert!(!is_system_noise_read(Path::new("/home/dev/.env")));
         assert!(!is_system_noise_read(Path::new("/home/dev/.ssh/id_rsa")));
+        assert!(is_benign_device_write(Path::new("/dev/null")));
+        assert!(!is_benign_device_write(Path::new("/home/dev/.bashrc")));
     }
 
     #[test]

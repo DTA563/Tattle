@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::events::{Disposition, EvaluatedFinding, FindingKind, TraceEvent, TraceSummary};
 use crate::normalizer::{
-    deduplicate_findings, is_system_noise_read, normalize_lexical_path, path_to_slash_string,
+    deduplicate_findings, is_benign_device_write, is_system_noise_read, normalize_lexical_path,
+    path_to_slash_string,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -350,6 +351,9 @@ impl Policy {
                     ..
                 } => {
                     let norm = normalize_lexical_path(&cwd_norm, path);
+                    if is_benign_device_write(&norm) {
+                        continue;
+                    }
                     let slash = path_to_slash_string(&norm);
                     if !self.is_allowed_write(&slash, &cwd_norm) {
                         findings.push(EvaluatedFinding {
