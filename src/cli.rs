@@ -37,11 +37,19 @@ pub struct RunArgs {
     #[arg(long)]
     pub sarif_out: Option<PathBuf>,
 
-    /// Prompt interactively before allowing flagged operations (Phase 3).
+    /// Prompt interactively before allowing flagged operations.
     #[arg(long)]
     pub interactive: bool,
 
-    /// Select a tracing backend override (e.g. ptrace, etw, fs-usage).
+    /// Audit environment variable exposure and reads (execve envp + LD_PRELOAD/hooks).
+    #[arg(long)]
+    pub audit_env: bool,
+
+    /// Scrub sensitive environment variables matching policy before executing the child.
+    #[arg(long)]
+    pub scrub_env: bool,
+
+    /// Select a tracing backend override (e.g. ptrace, win-shim, etw, macos-shim, fs-usage).
     #[arg(long)]
     pub backend: Option<String>,
 

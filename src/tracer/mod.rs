@@ -7,7 +7,15 @@ use crate::events::{TraceEvent, TraceSummary};
 
 #[cfg(target_os = "linux")]
 pub mod linux_ptrace;
+#[cfg(target_os = "macos")]
+pub mod macos_fs_usage;
+#[cfg(target_os = "macos")]
+pub mod macos_shim;
 pub mod mock;
+#[cfg(target_os = "windows")]
+pub mod windows_etw;
+#[cfg(target_os = "windows")]
+pub mod windows_shim;
 
 /// Decision returned by an optional interactive policy hook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,7 +25,7 @@ pub enum TraceAction {
     Warn,
 }
 
-/// Callback invoked synchronously by tracers that support active gating (Phase 3).
+/// Callback invoked synchronously by tracers that support active gating.
 pub type DecisionHook = Arc<dyn Fn(&TraceEvent) -> TraceAction + Send + Sync>;
 
 #[derive(Clone)]
@@ -27,6 +35,7 @@ pub struct TracerConfig {
     pub follow_forks: bool,
     pub capture_dns: bool,
     pub capture_env: bool,
+    pub scrub_env: bool,
     pub backend: Option<String>,
     pub decision_hook: Option<DecisionHook>,
 }
@@ -39,6 +48,7 @@ impl TracerConfig {
             follow_forks: true,
             capture_dns: true,
             capture_env: false,
+            scrub_env: false,
             backend: None,
             decision_hook: None,
         }
@@ -75,11 +85,29 @@ pub fn default_tracer(backend: Option<&str>) -> Result<Box<dyn Tracer>, TracerEr
             "ptrace" => Err(TracerError::UnsupportedPlatform(
                 "ptrace backend is only available on Linux",
             )),
-            "etw" => Err(TracerError::UnsupportedPlatform(
-                "Windows ETW backend is planned for Phase 3",
+            #[cfg(target_os = "windows")]
+            "win-shim" => Ok(Box::new(windows_shim::WindowsShimTracer::new())),
+            #[cfg(not(target_os = "windows"))]
+            "win-shim" => Err(TracerError::UnsupportedPlatform(
+                "win-shim backend is only available on Windows",
             )),
+            #[cfg(target_os = "windows")]
+            "etw" => Ok(Box::new(windows_etw::WindowsEtwTracer::new())),
+            #[cfg(not(target_os = "windows"))]
+            "etw" => Err(TracerError::UnsupportedPlatform(
+                "etw backend is only available on Windows",
+            )),
+            #[cfg(target_os = "macos")]
+            "macos-shim" => Ok(Box::new(macos_shim::MacOsShimTracer::new())),
+            #[cfg(not(target_os = "macos"))]
+            "macos-shim" => Err(TracerError::UnsupportedPlatform(
+                "macos-shim backend is only available on macOS",
+            )),
+            #[cfg(target_os = "macos")]
+            "fs-usage" => Ok(Box::new(macos_fs_usage::MacOsFsUsageTracer::new())),
+            #[cfg(not(target_os = "macos"))]
             "fs-usage" => Err(TracerError::UnsupportedPlatform(
-                "macOS fs_usage backend is planned for Phase 3",
+                "fs-usage backend is only available on macOS",
             )),
             _ => Err(TracerError::UnsupportedPlatform(
                 "unknown tracing backend requested",
@@ -92,10 +120,20 @@ pub fn default_tracer(backend: Option<&str>) -> Result<Box<dyn Tracer>, TracerEr
         Ok(Box::new(linux_ptrace::LinuxPtraceTracer::new()))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Box::new(windows_shim::WindowsShimTracer::new()))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(macos_shim::MacOsShimTracer::new()))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         Err(TracerError::UnsupportedPlatform(
-            "native tracing on Windows/macOS lands in Phase 3; run on Linux (or WSL2/CI) for live ptrace tracing",
+            "no tracing backend is available for this platform",
         ))
     }
 }

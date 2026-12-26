@@ -1,7 +1,9 @@
 pub mod cli;
 pub mod dns;
+pub mod env_audit;
 pub mod events;
 pub mod export;
+pub mod interactive;
 pub mod normalizer;
 pub mod policy;
 pub mod reporter;

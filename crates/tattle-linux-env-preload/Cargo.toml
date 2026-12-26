@@ -1,0 +1,13 @@
+[package]
+name = "tattle-linux-env-preload"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+name = "tattle_linux_env_preload"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
