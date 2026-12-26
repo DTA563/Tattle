@@ -14,6 +14,7 @@ use nix::sys::uio::{process_vm_readv, RemoteIoVec};
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 
+use crate::dns::{load_system_resolvers, DnsCache};
 use crate::events::{NetProto, ProcessInfo, RecordedEvent, TraceEvent, TraceSummary};
 use crate::normalizer::normalize_lexical_path;
 use crate::tracer::{Tracer, TracerConfig, TracerError};
@@ -24,6 +25,54 @@ const MAX_ARGV_COUNT: usize = 64;
 const MAX_ARG_BYTES: usize = 1024;
 const MAX_ENV_SCAN: usize = 256;
 const MAX_ENV_BYTES: usize = 1024;
+const MAX_DNS_PACKET_BYTES: usize = 4096;
+const DNS_PORT: u16 = 53;
+
+struct DnsTracker {
+    cache: DnsCache,
+    resolvers: HashSet<IpAddr>,
+    dns_fds: HashSet<(u32, i32)>,
+    enabled: bool,
+}
+
+impl DnsTracker {
+    fn new(enabled: bool) -> Self {
+        Self {
+            cache: if enabled {
+                DnsCache::from_system_hosts()
+            } else {
+                DnsCache::new()
+            },
+            resolvers: if enabled {
+                load_system_resolvers()
+            } else {
+                HashSet::new()
+            },
+            dns_fds: HashSet::new(),
+            enabled,
+        }
+    }
+
+    fn is_system_dns_endpoint(&self, ip: &IpAddr, port: u16) -> bool {
+        self.enabled && port == DNS_PORT && (ip.is_loopback() || self.resolvers.contains(ip))
+    }
+
+    fn ingest<F>(&mut self, tgid: u32, payload: &[u8], record: &mut F)
+    where
+        F: FnMut(TraceEvent),
+    {
+        if !self.enabled || payload.len() <= 12 {
+            return;
+        }
+        for (hostname, resolved_ips) in self.cache.ingest_packet(payload) {
+            record(TraceEvent::DnsLookup {
+                pid: tgid,
+                hostname,
+                resolved_ips,
+            });
+        }
+    }
+}
 
 #[derive(Debug)]
 struct ThreadState {
@@ -49,6 +98,23 @@ enum PendingSyscall {
         context_label: Option<String>,
     },
     Connect,
+    Close {
+        fd: i32,
+    },
+    RecvBuf {
+        fd: i32,
+        buf_ptr: usize,
+        src_addr_ptr: usize,
+        src_addrlen_ptr: usize,
+    },
+    RecvMsg {
+        fd: i32,
+        msghdr_ptr: usize,
+    },
+    RecvMmsg {
+        fd: i32,
+        mmsghdr_ptr: usize,
+    },
 }
 
 pub struct LinuxPtraceTracer;
@@ -222,6 +288,7 @@ fn run_x86_64(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
     }
 
     let mut pending_clone_parent_is_thread: HashMap<Pid, bool> = HashMap::new();
+    let mut dns_tracker = DnsTracker::new(config.capture_dns);
 
     while !threads.is_empty() {
         let status = match waitpid(Some(Pid::from_raw(-1)), Some(WaitPidFlag::__WALL)) {
@@ -245,14 +312,27 @@ fn run_x86_64(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
                     Ok(regs) => {
                         if !state.in_syscall {
                             state.in_syscall = true;
-                            let is_thread_clone =
-                                handle_syscall_enter(pid, state, &regs, &config.cwd, &mut record);
+                            let is_thread_clone = handle_syscall_enter(
+                                pid,
+                                state,
+                                &regs,
+                                &config.cwd,
+                                &mut dns_tracker,
+                                &mut record,
+                            );
                             if let Some(is_thread) = is_thread_clone {
                                 pending_clone_parent_is_thread.insert(pid, is_thread);
                             }
                         } else {
                             state.in_syscall = false;
-                            handle_syscall_exit(pid, state, &regs, &mut processes, &mut record);
+                            handle_syscall_exit(
+                                pid,
+                                state,
+                                &regs,
+                                &mut processes,
+                                &mut dns_tracker,
+                                &mut record,
+                            );
                             pending_clone_parent_is_thread.remove(&pid);
                         }
                     }
@@ -381,6 +461,19 @@ fn run_x86_64(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
 
     let child_process_count = processes.keys().filter(|pid| **pid != root_pid_u32).count();
 
+    // Retroactively enrich any NetConnect event whose IP resolved concurrently.
+    if dns_tracker.enabled {
+        for recorded in &mut events {
+            if let TraceEvent::NetConnect { ip, hostname, .. } = &mut recorded.event {
+                if hostname.is_none() {
+                    if let Some(resolved) = dns_tracker.cache.lookup(ip) {
+                        *hostname = Some(resolved.to_string());
+                    }
+                }
+            }
+        }
+    }
+
     Ok(TraceSummary {
         root_pid: root_pid_u32,
         command: config.command.clone(),
@@ -408,6 +501,7 @@ fn handle_syscall_enter<F>(
     state: &mut ThreadState,
     regs: &libc::user_regs_struct,
     fallback_cwd: &Path,
+    dns: &mut DnsTracker,
     record: &mut F,
 ) -> Option<bool>
 where
@@ -483,20 +577,105 @@ where
             }
         }
         libc::SYS_connect => {
+            let fd = regs.rdi as i32;
             let addr_ptr = regs.rsi as usize;
             let addr_len = (regs.rdx as usize).min(128);
             if let Some((ip, port)) = read_sockaddr_ip_port(pid, addr_ptr, addr_len) {
-                if port != 0 {
+                if port == DNS_PORT && dns.enabled {
+                    dns.dns_fds.insert((state.tgid, fd));
+                }
+                if port != 0 && !dns.is_system_dns_endpoint(&ip, port) {
+                    let hostname = dns.cache.lookup(&ip).map(str::to_string);
                     record(TraceEvent::NetConnect {
                         pid: state.tgid,
                         ip,
                         port,
                         proto: NetProto::Tcp,
-                        hostname: None,
+                        hostname,
                     });
                 }
             }
             state.pending = Some(PendingSyscall::Connect);
+        }
+        libc::SYS_sendto => {
+            if dns.enabled {
+                let fd = regs.rdi as i32;
+                let dest_ptr = regs.r8 as usize;
+                let dest_len = (regs.r9 as usize).min(128);
+                if let Some((_ip, DNS_PORT)) = read_sockaddr_ip_port(pid, dest_ptr, dest_len) {
+                    dns.dns_fds.insert((state.tgid, fd));
+                }
+            }
+        }
+        libc::SYS_sendmsg => {
+            if dns.enabled {
+                let fd = regs.rdi as i32;
+                let msghdr_ptr = regs.rsi as usize;
+                if msghdr_targets_dns_port(pid, msghdr_ptr) {
+                    dns.dns_fds.insert((state.tgid, fd));
+                }
+            }
+        }
+        libc::SYS_sendmmsg => {
+            if dns.enabled {
+                let fd = regs.rdi as i32;
+                let mmsghdr_ptr = regs.rsi as usize;
+                let vlen = (regs.rdx as usize).min(8);
+                let stride = std::mem::size_of::<libc::mmsghdr>();
+                for i in 0..vlen {
+                    if msghdr_targets_dns_port(pid, mmsghdr_ptr + i * stride) {
+                        dns.dns_fds.insert((state.tgid, fd));
+                        break;
+                    }
+                }
+            }
+        }
+        libc::SYS_recvfrom => {
+            if dns.enabled {
+                state.pending = Some(PendingSyscall::RecvBuf {
+                    fd: regs.rdi as i32,
+                    buf_ptr: regs.rsi as usize,
+                    src_addr_ptr: regs.r8 as usize,
+                    src_addrlen_ptr: regs.r9 as usize,
+                });
+            }
+        }
+        libc::SYS_read => {
+            if dns.enabled {
+                let fd = regs.rdi as i32;
+                if dns.dns_fds.contains(&(state.tgid, fd)) {
+                    state.pending = Some(PendingSyscall::RecvBuf {
+                        fd,
+                        buf_ptr: regs.rsi as usize,
+                        src_addr_ptr: 0,
+                        src_addrlen_ptr: 0,
+                    });
+                }
+            }
+        }
+        libc::SYS_recvmsg => {
+            if dns.enabled {
+                state.pending = Some(PendingSyscall::RecvMsg {
+                    fd: regs.rdi as i32,
+                    msghdr_ptr: regs.rsi as usize,
+                });
+            }
+        }
+        libc::SYS_recvmmsg => {
+            if dns.enabled {
+                state.pending = Some(PendingSyscall::RecvMmsg {
+                    fd: regs.rdi as i32,
+                    mmsghdr_ptr: regs.rsi as usize,
+                });
+            }
+        }
+        libc::SYS_close => {
+            if dns.enabled {
+                let fd = regs.rdi as i32;
+                if dns.dns_fds.contains(&(state.tgid, fd)) {
+                    state.pending = Some(PendingSyscall::Close { fd });
+                }
+            }
         }
         libc::SYS_execve => {
             if let Some(raw_path) = read_tracee_cstring(pid, regs.rdi as usize, MAX_PATH_BYTES) {
@@ -531,10 +710,11 @@ where
 
 #[cfg(target_arch = "x86_64")]
 fn handle_syscall_exit<F>(
-    _pid: Pid,
+    pid: Pid,
     state: &mut ThreadState,
     regs: &libc::user_regs_struct,
     processes: &mut BTreeMap<u32, ProcessInfo>,
+    dns: &mut DnsTracker,
     record: &mut F,
 ) where
     F: FnMut(TraceEvent),
@@ -607,7 +787,128 @@ fn handle_syscall_exit<F>(
             }
         }
         PendingSyscall::Connect => {}
+        PendingSyscall::Close { fd } => {
+            if ret == 0 {
+                dns.dns_fds.remove(&(state.tgid, fd));
+            }
+        }
+        PendingSyscall::RecvBuf {
+            fd,
+            buf_ptr,
+            src_addr_ptr,
+            src_addrlen_ptr,
+        } => {
+            if ret > 12 {
+                let from_dns_fd = dns.dns_fds.contains(&(state.tgid, fd));
+                let from_port_53 = src_addr_ptr != 0
+                    && src_addrlen_ptr != 0
+                    && read_socklen_addr(pid, src_addr_ptr, src_addrlen_ptr)
+                        .map(|(_, port)| port == DNS_PORT)
+                        .unwrap_or(false);
+                if from_dns_fd || from_port_53 {
+                    let read_len = (ret as usize).min(MAX_DNS_PACKET_BYTES);
+                    if let Some(payload) = read_tracee_bytes(pid, buf_ptr, read_len) {
+                        dns.ingest(state.tgid, &payload, record);
+                    }
+                }
+            }
+        }
+        PendingSyscall::RecvMsg { fd, msghdr_ptr } => {
+            if ret > 12 {
+                let is_dns = dns.dns_fds.contains(&(state.tgid, fd))
+                    || msghdr_targets_dns_port(pid, msghdr_ptr);
+                if is_dns {
+                    if let Some(payload) = read_msghdr_first_iov(pid, msghdr_ptr, ret as usize) {
+                        dns.ingest(state.tgid, &payload, record);
+                    }
+                }
+            }
+        }
+        PendingSyscall::RecvMmsg { fd, mmsghdr_ptr } => {
+            if ret > 0 {
+                let count = (ret as usize).min(8);
+                let stride = std::mem::size_of::<libc::mmsghdr>();
+                let known_dns = dns.dns_fds.contains(&(state.tgid, fd));
+                for i in 0..count {
+                    let entry_ptr = mmsghdr_ptr + i * stride;
+                    if let Some(msg_len) = read_mmsghdr_len(pid, entry_ptr) {
+                        if msg_len > 12 && (known_dns || msghdr_targets_dns_port(pid, entry_ptr)) {
+                            if let Some(payload) = read_msghdr_first_iov(pid, entry_ptr, msg_len) {
+                                dns.ingest(state.tgid, &payload, record);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn read_socklen_addr(pid: Pid, addr_ptr: usize, addrlen_ptr: usize) -> Option<(IpAddr, u16)> {
+    let len_bytes = read_tracee_bytes(pid, addrlen_ptr, std::mem::size_of::<u32>())?;
+    let len = u32::from_ne_bytes(len_bytes.try_into().ok()?) as usize;
+    read_sockaddr_ip_port(pid, addr_ptr, len.min(128))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn read_msghdr(pid: Pid, msghdr_ptr: usize) -> Option<libc::msghdr> {
+    if msghdr_ptr == 0 {
+        return None;
+    }
+    let size = std::mem::size_of::<libc::msghdr>();
+    let bytes = read_tracee_bytes(pid, msghdr_ptr, size)?;
+    if bytes.len() != size {
+        return None;
+    }
+    // SAFETY: libc::msghdr is a plain C struct; we copy exact initialized bytes using read_unaligned.
+    let hdr = unsafe { ptr::read_unaligned(bytes.as_ptr() as *const libc::msghdr) };
+    Some(hdr)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn msghdr_targets_dns_port(pid: Pid, msghdr_ptr: usize) -> bool {
+    let Some(hdr) = read_msghdr(pid, msghdr_ptr) else {
+        return false;
+    };
+    let name_ptr = hdr.msg_name as usize;
+    let name_len = (hdr.msg_namelen as usize).min(128);
+    matches!(
+        read_sockaddr_ip_port(pid, name_ptr, name_len),
+        Some((_, DNS_PORT))
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+fn read_msghdr_first_iov(pid: Pid, msghdr_ptr: usize, max_bytes: usize) -> Option<Vec<u8>> {
+    let hdr = read_msghdr(pid, msghdr_ptr)?;
+    if hdr.msg_iov.is_null() || hdr.msg_iovlen == 0 {
+        return None;
+    }
+    let iov_size = std::mem::size_of::<libc::iovec>();
+    let iov_bytes = read_tracee_bytes(pid, hdr.msg_iov as usize, iov_size)?;
+    if iov_bytes.len() != iov_size {
+        return None;
+    }
+    // SAFETY: libc::iovec is a plain C struct; read_unaligned avoids alignment issues.
+    let iov = unsafe { ptr::read_unaligned(iov_bytes.as_ptr() as *const libc::iovec) };
+    let to_read = max_bytes.min(iov.iov_len).min(MAX_DNS_PACKET_BYTES);
+    read_tracee_bytes(pid, iov.iov_base as usize, to_read)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn read_mmsghdr_len(pid: Pid, mmsghdr_ptr: usize) -> Option<usize> {
+    if mmsghdr_ptr == 0 {
+        return None;
+    }
+    let size = std::mem::size_of::<libc::mmsghdr>();
+    let bytes = read_tracee_bytes(pid, mmsghdr_ptr, size)?;
+    if bytes.len() != size {
+        return None;
+    }
+    // SAFETY: libc::mmsghdr is a plain C struct; read_unaligned avoids alignment issues.
+    let mhdr = unsafe { ptr::read_unaligned(bytes.as_ptr() as *const libc::mmsghdr) };
+    Some(mhdr.msg_len as usize)
 }
 
 #[cfg(target_arch = "x86_64")]

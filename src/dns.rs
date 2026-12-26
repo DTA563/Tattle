@@ -1,0 +1,444 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
+
+const DNS_HEADER_LEN: usize = 12;
+const MAX_COMPRESSION_JUMPS: usize = 16;
+const MAX_RR_COUNT: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedDnsPacket {
+    pub queries: Vec<String>,
+    /// Resolved (hostname, ip) pairs. Question QNAMEs resolved via CNAME chains
+    /// are listed before raw intermediate target names.
+    pub records: Vec<(String, IpAddr)>,
+}
+
+/// Parse an RFC 1035 DNS response packet (UDP payload, no length prefix).
+///
+/// Supports `A`, `AAAA`, and `CNAME` resource records as well as `0xC0`
+/// name compression pointers with a bounded jump guard against pointer loops.
+pub fn parse_dns_packet(buf: &[u8]) -> Option<ParsedDnsPacket> {
+    if buf.len() < DNS_HEADER_LEN {
+        return None;
+    }
+
+    let flags_hi = buf[2];
+    let flags_lo = buf[3];
+    // Require QR=1 (response) and RCODE=0 (no error).
+    if (flags_hi & 0x80) == 0 || (flags_lo & 0x0F) != 0 {
+        return None;
+    }
+
+    let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    if qdcount > MAX_RR_COUNT || ancount == 0 {
+        return None;
+    }
+
+    let mut pos = DNS_HEADER_LEN;
+    let mut queries = Vec::with_capacity(qdcount);
+    for _ in 0..qdcount {
+        let (qname, next_pos) = parse_dns_name(buf, pos)?;
+        pos = next_pos.checked_add(4)?; // skip QTYPE + QCLASS
+        if pos > buf.len() {
+            return None;
+        }
+        if !qname.is_empty() {
+            queries.push(qname);
+        }
+    }
+
+    let mut direct_ips: Vec<(String, IpAddr)> = Vec::new();
+    let mut cnames: HashMap<String, String> = HashMap::new();
+    let limit = ancount.min(MAX_RR_COUNT);
+
+    for _ in 0..limit {
+        let (owner, next_pos) = match parse_dns_name(buf, pos) {
+            Some(v) => v,
+            None => break,
+        };
+        if next_pos + 10 > buf.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([buf[next_pos], buf[next_pos + 1]]);
+        let rclass = u16::from_be_bytes([buf[next_pos + 2], buf[next_pos + 3]]);
+        let rdlen = u16::from_be_bytes([buf[next_pos + 8], buf[next_pos + 9]]) as usize;
+        let rdata_start = next_pos + 10;
+        let rdata_end = match rdata_start.checked_add(rdlen) {
+            Some(end) if end <= buf.len() => end,
+            _ => break,
+        };
+
+        if rclass == 1 {
+            match rtype {
+                1 if rdlen == 4 => {
+                    let ip = Ipv4Addr::new(
+                        buf[rdata_start],
+                        buf[rdata_start + 1],
+                        buf[rdata_start + 2],
+                        buf[rdata_start + 3],
+                    );
+                    direct_ips.push((owner, IpAddr::V4(ip)));
+                }
+                28 if rdlen == 16 => {
+                    let octets: [u8; 16] = buf[rdata_start..rdata_end].try_into().ok()?;
+                    let ip = Ipv6Addr::from(octets);
+                    let normalized = ip
+                        .to_ipv4_mapped()
+                        .map(IpAddr::V4)
+                        .unwrap_or(IpAddr::V6(ip));
+                    direct_ips.push((owner, normalized));
+                }
+                5 => {
+                    if let Some((target, _)) = parse_dns_name(buf, rdata_start) {
+                        if !owner.is_empty() && !target.is_empty() {
+                            cnames.insert(owner, target);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        pos = rdata_end;
+    }
+
+    if direct_ips.is_empty() {
+        return None;
+    }
+
+    let mut records: Vec<(String, IpAddr)> = Vec::new();
+    let mut seen: HashSet<(String, IpAddr)> = HashSet::new();
+
+    // First map any question QNAME whose CNAME chain leads to a resolved IP.
+    for qname in &queries {
+        let mut chain = HashSet::new();
+        let mut current = qname.as_str();
+        let mut hops = 0;
+        while hops < MAX_COMPRESSION_JUMPS {
+            chain.insert(current.to_string());
+            match cnames.get(current) {
+                Some(next) if !chain.contains(next) => {
+                    current = next.as_str();
+                    hops += 1;
+                }
+                _ => break,
+            }
+        }
+
+        for (owner, ip) in &direct_ips {
+            if chain.contains(owner) && seen.insert((qname.clone(), *ip)) {
+                records.push((qname.clone(), *ip));
+            }
+        }
+    }
+
+    // Fallback: if single-question packet contains an A/AAAA without an explicit CNAME bridge,
+    // still retain the direct owner records (and map QNAME when owners match case-insensitively).
+    for (owner, ip) in direct_ips {
+        if !owner.is_empty() && seen.insert((owner.clone(), ip)) {
+            records.push((owner, ip));
+        }
+    }
+
+    Some(ParsedDnsPacket { queries, records })
+}
+
+fn parse_dns_name(buf: &[u8], start_offset: usize) -> Option<(String, usize)> {
+    let mut labels: Vec<String> = Vec::new();
+    let mut pos = start_offset;
+    let mut next_offset_after_name: Option<usize> = None;
+    let mut jumps = 0;
+
+    loop {
+        if pos >= buf.len() {
+            return None;
+        }
+        let len = buf[pos];
+        if len == 0 {
+            let end = next_offset_after_name.unwrap_or(pos + 1);
+            return Some((labels.join("."), end));
+        }
+
+        match len & 0xC0 {
+            0xC0 => {
+                if pos + 1 >= buf.len() {
+                    return None;
+                }
+                jumps += 1;
+                if jumps > MAX_COMPRESSION_JUMPS {
+                    return None;
+                }
+                if next_offset_after_name.is_none() {
+                    next_offset_after_name = Some(pos + 2);
+                }
+                let ptr = (((len & 0x3F) as usize) << 8) | (buf[pos + 1] as usize);
+                if ptr >= buf.len() {
+                    return None;
+                }
+                pos = ptr;
+            }
+            0x00 => {
+                let label_len = len as usize;
+                let label_start = pos + 1;
+                let label_end = label_start.checked_add(label_len)?;
+                if label_end > buf.len() {
+                    return None;
+                }
+                let label = std::str::from_utf8(&buf[label_start..label_end]).ok()?;
+                labels.push(label.to_ascii_lowercase());
+                pos = label_end;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Parse `/etc/hosts` formatted text into IP -> primary hostname mappings.
+pub fn parse_etc_hosts(content: &str) -> HashMap<IpAddr, String> {
+    let mut map = HashMap::new();
+    for line in content.lines() {
+        let stripped = line.split('#').next().unwrap_or("").trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        let mut parts = stripped.split_whitespace();
+        let Some(ip_str) = parts.next() else {
+            continue;
+        };
+        let Ok(ip) = ip_str.parse::<IpAddr>() else {
+            continue;
+        };
+        if let Some(host) = parts.next() {
+            let clean = host.trim_end_matches('.').to_ascii_lowercase();
+            if !clean.is_empty() {
+                map.entry(ip).or_insert(clean);
+            }
+        }
+    }
+    map
+}
+
+/// Parse nameserver IP addresses from `/etc/resolv.conf`.
+pub fn parse_resolv_conf(content: &str) -> HashSet<IpAddr> {
+    let mut servers = HashSet::new();
+    for line in content.lines() {
+        let stripped = line.split('#').next().unwrap_or("").trim();
+        let mut parts = stripped.split_whitespace();
+        if parts.next() == Some("nameserver") {
+            if let Some(ip_str) = parts.next() {
+                if let Ok(ip) = ip_str.parse::<IpAddr>() {
+                    servers.insert(ip);
+                }
+            }
+        }
+    }
+    servers
+}
+
+/// Load system nameserver IPs from `/etc/resolv.conf` on Unix systems.
+pub fn load_system_resolvers() -> HashSet<IpAddr> {
+    let mut resolvers = HashSet::new();
+    if let Ok(content) = std::fs::read_to_string("/etc/resolv.conf") {
+        resolvers.extend(parse_resolv_conf(&content));
+    }
+    resolvers
+}
+
+/// Thread-local IP-to-hostname cache populated from `/etc/hosts` and observed DNS responses.
+#[derive(Debug, Default, Clone)]
+pub struct DnsCache {
+    ip_to_host: HashMap<IpAddr, String>,
+    seen_lookups: HashSet<(String, IpAddr)>,
+}
+
+impl DnsCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_system_hosts() -> Self {
+        let mut cache = Self::new();
+        let hosts_path = if cfg!(windows) {
+            Path::new(r"C:\Windows\System32\drivers\etc\hosts")
+        } else {
+            Path::new("/etc/hosts")
+        };
+        if let Ok(content) = std::fs::read_to_string(hosts_path) {
+            for (ip, host) in parse_etc_hosts(&content) {
+                cache.insert(ip, host);
+            }
+        }
+        cache
+    }
+
+    pub fn insert(&mut self, ip: IpAddr, hostname: String) {
+        let clean = hostname.trim_end_matches('.').to_ascii_lowercase();
+        if !clean.is_empty() {
+            self.ip_to_host.entry(ip).or_insert(clean);
+        }
+    }
+
+    pub fn lookup(&self, ip: &IpAddr) -> Option<&str> {
+        self.ip_to_host.get(ip).map(String::as_str)
+    }
+
+    /// Parse a DNS response packet, update the cache, and return newly learned
+    /// `(hostname, resolved_ips)` groups suitable for `TraceEvent::DnsLookup`.
+    pub fn ingest_packet(&mut self, buf: &[u8]) -> Vec<(String, Vec<IpAddr>)> {
+        let Some(parsed) = parse_dns_packet(buf) else {
+            return Vec::new();
+        };
+
+        let mut new_by_host: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
+        for (host, ip) in parsed.records {
+            // Preserve the first (highest-priority, e.g. QNAME) mapping for each IP.
+            self.insert(ip, host.clone());
+            if self.seen_lookups.insert((host.clone(), ip)) {
+                new_by_host.entry(host).or_default().push(ip);
+            }
+        }
+
+        new_by_host.into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_name(name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for label in name.split('.') {
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
+        out.push(0);
+        out
+    }
+
+    fn build_header(qdcount: u16, ancount: u16, is_response: bool) -> Vec<u8> {
+        let mut hdr = vec![0u8; 12];
+        hdr[0] = 0x12;
+        hdr[1] = 0x34;
+        hdr[2] = if is_response { 0x81 } else { 0x01 };
+        hdr[3] = if is_response { 0x80 } else { 0x00 };
+        hdr[4..6].copy_from_slice(&qdcount.to_be_bytes());
+        hdr[6..8].copy_from_slice(&ancount.to_be_bytes());
+        hdr
+    }
+
+    #[test]
+    fn parses_compressed_a_and_aaaa_answers() {
+        let mut pkt = build_header(1, 2, true);
+        let qname_offset = pkt.len();
+        pkt.extend_from_slice(&encode_name("registry.npmjs.org"));
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE A
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS IN
+
+        // Answer 1: compressed pointer to qname, A 104.16.25.34
+        pkt.extend_from_slice(&[0xC0, qname_offset as u8]);
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&60u32.to_be_bytes());
+        pkt.extend_from_slice(&4u16.to_be_bytes());
+        pkt.extend_from_slice(&[104, 16, 25, 34]);
+
+        // Answer 2: compressed pointer to qname, AAAA 2606:4700::6810:1922
+        pkt.extend_from_slice(&[0xC0, qname_offset as u8]);
+        pkt.extend_from_slice(&28u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&60u32.to_be_bytes());
+        pkt.extend_from_slice(&16u16.to_be_bytes());
+        let v6: Ipv6Addr = "2606:4700::6810:1922".parse().unwrap();
+        pkt.extend_from_slice(&v6.octets());
+
+        let mut cache = DnsCache::new();
+        let learned = cache.ingest_packet(&pkt);
+        assert_eq!(learned.len(), 1);
+        assert_eq!(learned[0].0, "registry.npmjs.org");
+        assert_eq!(
+            cache.lookup(&IpAddr::V4(Ipv4Addr::new(104, 16, 25, 34))),
+            Some("registry.npmjs.org")
+        );
+        assert_eq!(cache.lookup(&IpAddr::V6(v6)), Some("registry.npmjs.org"));
+    }
+
+    #[test]
+    fn maps_cname_chain_ip_back_to_question_qname() {
+        let mut pkt = build_header(1, 2, true);
+        let qname_offset = pkt.len();
+        pkt.extend_from_slice(&encode_name("files.pythonhosted.org"));
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+
+        // Answer 1: CNAME -> dualstack.python.map.fastly.net
+        pkt.extend_from_slice(&[0xC0, qname_offset as u8]);
+        pkt.extend_from_slice(&5u16.to_be_bytes()); // CNAME
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&300u32.to_be_bytes());
+        let target = encode_name("dualstack.python.map.fastly.net");
+        pkt.extend_from_slice(&(target.len() as u16).to_be_bytes());
+        let cname_target_offset = pkt.len();
+        pkt.extend_from_slice(&target);
+
+        // Answer 2: dualstack... -> A 151.101.0.223
+        pkt.extend_from_slice(&[0xC0, cname_target_offset as u8]);
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&300u32.to_be_bytes());
+        pkt.extend_from_slice(&4u16.to_be_bytes());
+        pkt.extend_from_slice(&[151, 101, 0, 223]);
+
+        let mut cache = DnsCache::new();
+        cache.ingest_packet(&pkt);
+        assert_eq!(
+            cache.lookup(&IpAddr::V4(Ipv4Addr::new(151, 101, 0, 223))),
+            Some("files.pythonhosted.org")
+        );
+    }
+
+    #[test]
+    fn rejects_pointer_loop_and_truncated_packets() {
+        assert!(parse_dns_packet(&[0, 1, 2]).is_none());
+
+        let mut loop_pkt = build_header(1, 1, true);
+        loop_pkt.extend_from_slice(&[0xC0, 0x0C]); // self-referencing pointer at offset 12
+        loop_pkt.extend_from_slice(&[0, 1, 0, 1]);
+        assert!(parse_dns_packet(&loop_pkt).is_none());
+
+        // Query (QR=0) must be ignored
+        let mut query = build_header(1, 1, false);
+        query.extend_from_slice(&encode_name("example.com"));
+        query.extend_from_slice(&[0, 1, 0, 1]);
+        assert!(parse_dns_packet(&query).is_none());
+    }
+
+    #[test]
+    fn parses_etc_hosts_and_resolv_conf() {
+        let hosts = "
+# comment line
+127.0.0.1 localhost localhost.localdomain
+10.0.0.5 internal.corp.local # inline comment
+";
+        let map = parse_etc_hosts(hosts);
+        assert_eq!(
+            map.get(&IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+            Some(&"localhost".to_string())
+        );
+        assert_eq!(
+            map.get(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))),
+            Some(&"internal.corp.local".to_string())
+        );
+
+        let resolv = "
+search example.local
+nameserver 127.0.0.53
+nameserver 8.8.8.8
+";
+        let servers = parse_resolv_conf(resolv);
+        assert!(servers.contains(&IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53))));
+        assert!(servers.contains(&IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+    }
+}
