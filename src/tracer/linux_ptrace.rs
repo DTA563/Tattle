@@ -15,18 +15,23 @@ use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 
 use crate::dns::{load_system_resolvers, DnsCache};
-use crate::events::{NetProto, ProcessInfo, RecordedEvent, TraceEvent, TraceSummary};
+use crate::env_audit::is_internal_tattle_key;
+use crate::events::{
+    EnvAccessSource, NetProto, ProcessInfo, RecordedEvent, TraceEvent, TraceSummary,
+};
 use crate::normalizer::normalize_lexical_path;
-use crate::tracer::{Tracer, TracerConfig, TracerError};
+use crate::policy::Policy;
+use crate::tracer::{DecisionHook, TraceAction, Tracer, TracerConfig, TracerError};
 
 const PAGE_SIZE: usize = 4096;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_ARGV_COUNT: usize = 64;
 const MAX_ARG_BYTES: usize = 1024;
-const MAX_ENV_SCAN: usize = 256;
+const MAX_ENV_SCAN: usize = 512;
 const MAX_ENV_BYTES: usize = 1024;
 const MAX_DNS_PACKET_BYTES: usize = 4096;
 const DNS_PORT: u16 = 53;
+const ENV_PRELOAD_LIB_NAME: &str = "libtattle_linux_env_preload.so";
 
 struct DnsTracker {
     cache: DnsCache,
@@ -96,6 +101,11 @@ enum PendingSyscall {
         executable: PathBuf,
         argv: Vec<String>,
         context_label: Option<String>,
+        env_keys: Vec<String>,
+    },
+    Denied {
+        errno: libc::c_int,
+        event: TraceEvent,
     },
     Connect,
     Close {
@@ -149,11 +159,202 @@ impl Tracer for LinuxPtraceTracer {
     }
 }
 
+struct EnvPipeReader {
+    fd: i32,
+    buf: Vec<u8>,
+}
+
+impl EnvPipeReader {
+    fn new(fd: i32) -> Self {
+        Self {
+            fd,
+            buf: Vec::new(),
+        }
+    }
+
+    fn drain<F>(&mut self, root_pid: u32, record: &mut F)
+    where
+        F: FnMut(TraceEvent),
+    {
+        let mut tmp = [0u8; 4096];
+        loop {
+            // SAFETY: self.fd is a valid non-blocking pipe read end owned by this struct.
+            let n =
+                unsafe { libc::read(self.fd, tmp.as_mut_ptr().cast::<libc::c_void>(), tmp.len()) };
+            if n > 0 {
+                self.buf.extend_from_slice(&tmp[..n as usize]);
+            } else if n == 0 {
+                break;
+            } else {
+                let err = Errno::last();
+                if err == Errno::EINTR {
+                    continue;
+                }
+                break;
+            }
+        }
+
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=pos).collect();
+            let raw = &line[..pos];
+            if raw.is_empty() {
+                continue;
+            }
+            let key = String::from_utf8_lossy(raw).into_owned();
+            if !key.is_empty() && !is_internal_tattle_key(&key) {
+                record(TraceEvent::EnvAccess {
+                    pid: root_pid,
+                    key,
+                    source: EnvAccessSource::GetenvCall,
+                });
+            }
+        }
+    }
+}
+
+impl Drop for EnvPipeReader {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe {
+                let _ = libc::close(self.fd);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn find_preload_so() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+    let direct = exe_dir.join(ENV_PRELOAD_LIB_NAME);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if let Some(parent) = exe_dir.parent() {
+        let up = parent.join(ENV_PRELOAD_LIB_NAME);
+        if up.is_file() {
+            return Some(up);
+        }
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+fn build_child_envp(
+    scrub_policy: Option<&Policy>,
+    preload_so: Option<&Path>,
+    pipe_write_fd: Option<i32>,
+) -> Vec<CString> {
+    let mut c_env = Vec::new();
+    let mut existing_preload: Option<Vec<u8>> = None;
+
+    for (k, v) in std::env::vars_os() {
+        let key_bytes = k.as_bytes();
+        let val_bytes = v.as_bytes();
+
+        if let Some(policy) = scrub_policy {
+            let key_str = k.to_string_lossy();
+            if policy.is_sensitive_env_key(&key_str) {
+                continue;
+            }
+        }
+
+        if preload_so.is_some() {
+            if key_bytes == b"TATTLE_ENV_PIPE_FD" {
+                continue;
+            }
+            if key_bytes == b"LD_PRELOAD" {
+                if !val_bytes.is_empty() {
+                    existing_preload = Some(val_bytes.to_vec());
+                }
+                continue;
+            }
+        }
+
+        let mut entry = Vec::with_capacity(key_bytes.len() + 1 + val_bytes.len());
+        entry.extend_from_slice(key_bytes);
+        entry.push(b'=');
+        entry.extend_from_slice(val_bytes);
+        if let Ok(cs) = CString::new(entry) {
+            c_env.push(cs);
+        }
+    }
+
+    if let (Some(so_path), Some(write_fd)) = (preload_so, pipe_write_fd) {
+        let mut preload_val = so_path.as_os_str().as_bytes().to_vec();
+        if let Some(prev) = existing_preload {
+            preload_val.push(b':');
+            preload_val.extend_from_slice(&prev);
+        }
+        let mut preload_entry = Vec::with_capacity(b"LD_PRELOAD=".len() + preload_val.len());
+        preload_entry.extend_from_slice(b"LD_PRELOAD=");
+        preload_entry.extend_from_slice(&preload_val);
+        if let Ok(cs) = CString::new(preload_entry) {
+            c_env.push(cs);
+        }
+
+        if let Ok(cs) = CString::new(format!("TATTLE_ENV_PIPE_FD={write_fd}")) {
+            c_env.push(cs);
+        }
+    }
+
+    c_env
+}
+
 #[cfg(target_arch = "x86_64")]
 fn run_x86_64(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
     if config.command.is_empty() {
         return Err(TracerError::EmptyCommand);
     }
+
+    let scrub_policy = if config.scrub_env {
+        Some(Policy::load_or_default(None, &config.cwd).map_err(|e| {
+            TracerError::SpawnFailed(format!("failed to load policy for env scrubbing: {e}"))
+        })?)
+    } else {
+        None
+    };
+
+    let preload_so = if config.capture_env {
+        find_preload_so()
+    } else {
+        None
+    };
+
+    // Set up non-blocking pipe for LD_PRELOAD getenv() capture.
+    // Read end gets FD_CLOEXEC so the child does not inherit it; write end stays inheritable.
+    let mut env_pipe_reader: Option<EnvPipeReader> = None;
+    let mut env_pipe_write_fd: i32 = -1;
+    if preload_so.is_some() {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: fds is a valid 2-element stack buffer.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK) } == 0 {
+            let read_fd = fds[0];
+            let write_fd = fds[1];
+            unsafe {
+                let _ = libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            env_pipe_reader = Some(EnvPipeReader::new(read_fd));
+            env_pipe_write_fd = write_fd;
+        }
+    }
+
+    let use_custom_env = scrub_policy.is_some() || (preload_so.is_some() && env_pipe_write_fd >= 0);
+    let c_env: Vec<CString> = if use_custom_env {
+        build_child_envp(
+            scrub_policy.as_ref(),
+            if env_pipe_write_fd >= 0 {
+                preload_so.as_deref()
+            } else {
+                None
+            },
+            (env_pipe_write_fd >= 0).then_some(env_pipe_write_fd),
+        )
+    } else {
+        Vec::new()
+    };
+    let mut envp_ptrs: Vec<*const libc::c_char> = c_env.iter().map(|s| s.as_ptr()).collect();
+    envp_ptrs.push(ptr::null());
 
     // Pre-allocate all CStrings and pointer arrays before fork() for async-signal safety.
     let prog = CString::new(config.command[0].as_str())
@@ -171,19 +372,29 @@ fn run_x86_64(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
 
     let cwd_cstr = CString::new(config.cwd.as_os_str().as_bytes())
         .map_err(|e| TracerError::SpawnFailed(format!("invalid cwd: {e}")))?;
+    let child_read_fd = env_pipe_reader.as_ref().map(|r| r.fd).unwrap_or(-1);
 
     // SAFETY: fork() is executed before spawning background threads in this process,
     // and the child only calls async-signal-safe libc routines before execvp/_exit.
     let child_pid = unsafe { libc::fork() };
     if child_pid < 0 {
-        return Err(TracerError::SpawnFailed(format!(
-            "fork failed: {}",
-            Errno::last()
-        )));
+        let err = Errno::last();
+        if env_pipe_write_fd >= 0 {
+            unsafe {
+                let _ = libc::close(env_pipe_write_fd);
+            }
+        }
+        return Err(TracerError::SpawnFailed(format!("fork failed: {err}")));
     }
 
     if child_pid == 0 {
+        extern "C" {
+            static mut environ: *mut *mut libc::c_char;
+        }
         unsafe {
+            if child_read_fd >= 0 {
+                let _ = libc::close(child_read_fd);
+            }
             let _ = libc::chdir(cwd_cstr.as_ptr());
             if libc::ptrace(
                 libc::PTRACE_TRACEME,
@@ -195,8 +406,18 @@ fn run_x86_64(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
                 libc::_exit(126);
             }
             libc::raise(libc::SIGSTOP);
+            if use_custom_env {
+                environ = envp_ptrs.as_ptr() as *mut *mut libc::c_char;
+            }
             libc::execvp(prog.as_ptr(), argv_ptrs.as_ptr());
             libc::_exit(127);
+        }
+    }
+
+    // Close the parent's copy of the write end so EOF is observed once all children exit.
+    if env_pipe_write_fd >= 0 {
+        unsafe {
+            let _ = libc::close(env_pipe_write_fd);
         }
     }
 
@@ -317,6 +538,8 @@ fn run_x86_64(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
                                 state,
                                 &regs,
                                 &config.cwd,
+                                config.capture_env,
+                                config.decision_hook.as_ref(),
                                 &mut dns_tracker,
                                 &mut record,
                             );
@@ -457,6 +680,14 @@ fn run_x86_64(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
             }
             WaitStatus::StillAlive => {}
         }
+
+        if let Some(reader) = env_pipe_reader.as_mut() {
+            reader.drain(root_pid_u32, &mut record);
+        }
+    }
+
+    if let Some(reader) = env_pipe_reader.as_mut() {
+        reader.drain(root_pid_u32, &mut record);
     }
 
     let child_process_count = processes.keys().filter(|pid| **pid != root_pid_u32).count();
@@ -496,11 +727,89 @@ fn resume_syscall(pid: Pid, sig: Option<Signal>, threads: &mut HashMap<Pid, Thre
 }
 
 #[cfg(target_arch = "x86_64")]
+fn deny_syscall(
+    pid: Pid,
+    regs: &libc::user_regs_struct,
+    errno: libc::c_int,
+    event: TraceEvent,
+) -> PendingSyscall {
+    let mut new_regs = *regs;
+    new_regs.orig_rax = u64::MAX; // -1i64 as u64 skips syscall execution in the Linux kernel
+    let _ = ptrace::setregs(pid, new_regs);
+    PendingSyscall::Denied { errno, event }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+fn prepare_open_pending(
+    pid: Pid,
+    tgid: u32,
+    regs: &libc::user_regs_struct,
+    path: PathBuf,
+    is_read: bool,
+    is_write: bool,
+    created: bool,
+    decision_hook: Option<&DecisionHook>,
+) -> PendingSyscall {
+    if let Some(hook) = decision_hook {
+        if is_write {
+            let candidate = TraceEvent::FileWrite {
+                pid: tgid,
+                path: path.clone(),
+                created,
+                succeeded: true,
+            };
+            if hook(&candidate) == TraceAction::Deny {
+                return deny_syscall(
+                    pid,
+                    regs,
+                    libc::EACCES,
+                    TraceEvent::FileWrite {
+                        pid: tgid,
+                        path,
+                        created,
+                        succeeded: false,
+                    },
+                );
+            }
+        }
+        if is_read {
+            let candidate = TraceEvent::FileRead {
+                pid: tgid,
+                path: path.clone(),
+                succeeded: true,
+            };
+            if hook(&candidate) == TraceAction::Deny {
+                return deny_syscall(
+                    pid,
+                    regs,
+                    libc::EACCES,
+                    TraceEvent::FileRead {
+                        pid: tgid,
+                        path,
+                        succeeded: false,
+                    },
+                );
+            }
+        }
+    }
+    PendingSyscall::Open {
+        path,
+        is_read,
+        is_write,
+        created,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
 fn handle_syscall_enter<F>(
     pid: Pid,
     state: &mut ThreadState,
     regs: &libc::user_regs_struct,
     fallback_cwd: &Path,
+    capture_env: bool,
+    decision_hook: Option<&DecisionHook>,
     dns: &mut DnsTracker,
     record: &mut F,
 ) -> Option<bool>
@@ -529,7 +838,17 @@ where
             if let Some(raw_path) = read_tracee_cstring(pid, regs.rdi as usize, MAX_PATH_BYTES) {
                 let flags = regs.rsi as libc::c_int;
                 let path = resolve_tracee_path(pid, libc::AT_FDCWD, &raw_path, fallback_cwd);
-                state.pending = Some(classify_open(path, flags));
+                let (is_read, is_write, created) = classify_open_flags(flags);
+                state.pending = Some(prepare_open_pending(
+                    pid,
+                    state.tgid,
+                    regs,
+                    path,
+                    is_read,
+                    is_write,
+                    created,
+                    decision_hook,
+                ));
             }
         }
         libc::SYS_openat => {
@@ -537,7 +856,17 @@ where
                 let dirfd = regs.rdi as i32;
                 let flags = regs.rdx as libc::c_int;
                 let path = resolve_tracee_path(pid, dirfd, &raw_path, fallback_cwd);
-                state.pending = Some(classify_open(path, flags));
+                let (is_read, is_write, created) = classify_open_flags(flags);
+                state.pending = Some(prepare_open_pending(
+                    pid,
+                    state.tgid,
+                    regs,
+                    path,
+                    is_read,
+                    is_write,
+                    created,
+                    decision_hook,
+                ));
             }
         }
         libc::SYS_openat2 => {
@@ -549,31 +878,85 @@ where
                     .map(|arr| u64::from_ne_bytes(arr) as libc::c_int)
                     .unwrap_or(0);
                 let path = resolve_tracee_path(pid, dirfd, &raw_path, fallback_cwd);
-                state.pending = Some(classify_open(path, flags));
+                let (is_read, is_write, created) = classify_open_flags(flags);
+                state.pending = Some(prepare_open_pending(
+                    pid,
+                    state.tgid,
+                    regs,
+                    path,
+                    is_read,
+                    is_write,
+                    created,
+                    decision_hook,
+                ));
             }
         }
         libc::SYS_creat => {
             if let Some(raw_path) = read_tracee_cstring(pid, regs.rdi as usize, MAX_PATH_BYTES) {
                 let path = resolve_tracee_path(pid, libc::AT_FDCWD, &raw_path, fallback_cwd);
-                state.pending = Some(PendingSyscall::Open {
+                state.pending = Some(prepare_open_pending(
+                    pid,
+                    state.tgid,
+                    regs,
                     path,
-                    is_read: false,
-                    is_write: true,
-                    created: true,
-                });
+                    false,
+                    true,
+                    true,
+                    decision_hook,
+                ));
             }
         }
         libc::SYS_unlink => {
             if let Some(raw_path) = read_tracee_cstring(pid, regs.rdi as usize, MAX_PATH_BYTES) {
                 let path = resolve_tracee_path(pid, libc::AT_FDCWD, &raw_path, fallback_cwd);
-                state.pending = Some(PendingSyscall::Unlink { path });
+                let denied = decision_hook.is_some_and(|hook| {
+                    hook(&TraceEvent::FileDelete {
+                        pid: state.tgid,
+                        path: path.clone(),
+                        succeeded: true,
+                    }) == TraceAction::Deny
+                });
+                state.pending = Some(if denied {
+                    deny_syscall(
+                        pid,
+                        regs,
+                        libc::EACCES,
+                        TraceEvent::FileDelete {
+                            pid: state.tgid,
+                            path,
+                            succeeded: false,
+                        },
+                    )
+                } else {
+                    PendingSyscall::Unlink { path }
+                });
             }
         }
         libc::SYS_unlinkat => {
             if let Some(raw_path) = read_tracee_cstring(pid, regs.rsi as usize, MAX_PATH_BYTES) {
                 let dirfd = regs.rdi as i32;
                 let path = resolve_tracee_path(pid, dirfd, &raw_path, fallback_cwd);
-                state.pending = Some(PendingSyscall::Unlink { path });
+                let denied = decision_hook.is_some_and(|hook| {
+                    hook(&TraceEvent::FileDelete {
+                        pid: state.tgid,
+                        path: path.clone(),
+                        succeeded: true,
+                    }) == TraceAction::Deny
+                });
+                state.pending = Some(if denied {
+                    deny_syscall(
+                        pid,
+                        regs,
+                        libc::EACCES,
+                        TraceEvent::FileDelete {
+                            pid: state.tgid,
+                            path,
+                            succeeded: false,
+                        },
+                    )
+                } else {
+                    PendingSyscall::Unlink { path }
+                });
             }
         }
         libc::SYS_connect => {
@@ -586,13 +969,21 @@ where
                 }
                 if port != 0 && !dns.is_system_dns_endpoint(&ip, port) {
                     let hostname = dns.cache.lookup(&ip).map(str::to_string);
-                    record(TraceEvent::NetConnect {
+                    let candidate = TraceEvent::NetConnect {
                         pid: state.tgid,
                         ip,
                         port,
                         proto: NetProto::Tcp,
                         hostname,
-                    });
+                    };
+                    let denied =
+                        decision_hook.is_some_and(|hook| hook(&candidate) == TraceAction::Deny);
+                    if denied {
+                        state.pending =
+                            Some(deny_syscall(pid, regs, libc::ECONNREFUSED, candidate));
+                        return None;
+                    }
+                    record(candidate);
                 }
             }
             state.pending = Some(PendingSyscall::Connect);
@@ -681,11 +1072,13 @@ where
             if let Some(raw_path) = read_tracee_cstring(pid, regs.rdi as usize, MAX_PATH_BYTES) {
                 let executable = resolve_tracee_path(pid, libc::AT_FDCWD, &raw_path, fallback_cwd);
                 let argv = read_string_array(pid, regs.rsi as usize, MAX_ARGV_COUNT, MAX_ARG_BYTES);
-                let context_label = extract_npm_context(pid, regs.rdx as usize);
+                let (context_label, env_keys) =
+                    inspect_exec_env(pid, regs.rdx as usize, capture_env);
                 state.pending = Some(PendingSyscall::Exec {
                     executable,
                     argv,
                     context_label,
+                    env_keys,
                 });
             }
         }
@@ -694,11 +1087,13 @@ where
                 let dirfd = regs.rdi as i32;
                 let executable = resolve_tracee_path(pid, dirfd, &raw_path, fallback_cwd);
                 let argv = read_string_array(pid, regs.rdx as usize, MAX_ARGV_COUNT, MAX_ARG_BYTES);
-                let context_label = extract_npm_context(pid, regs.r10 as usize);
+                let (context_label, env_keys) =
+                    inspect_exec_env(pid, regs.r10 as usize, capture_env);
                 state.pending = Some(PendingSyscall::Exec {
                     executable,
                     argv,
                     context_label,
+                    env_keys,
                 });
             }
         }
@@ -759,6 +1154,7 @@ fn handle_syscall_exit<F>(
             executable,
             argv,
             context_label,
+            env_keys,
         } => {
             if ret == 0 {
                 let tgid = state.tgid;
@@ -784,7 +1180,20 @@ fn handle_syscall_exit<F>(
                     argv,
                     context_label,
                 });
+                for key in env_keys {
+                    record(TraceEvent::EnvAccess {
+                        pid: tgid,
+                        key,
+                        source: EnvAccessSource::ExecEnv,
+                    });
+                }
             }
+        }
+        PendingSyscall::Denied { errno, event } => {
+            let mut new_regs = *regs;
+            new_regs.rax = (-(errno as i64)) as u64;
+            let _ = ptrace::setregs(pid, new_regs);
+            record(event);
         }
         PendingSyscall::Connect => {}
         PendingSyscall::Close { fd } => {
@@ -912,18 +1321,13 @@ fn read_mmsghdr_len(pid: Pid, mmsghdr_ptr: usize) -> Option<usize> {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn classify_open(path: PathBuf, flags: libc::c_int) -> PendingSyscall {
+fn classify_open_flags(flags: libc::c_int) -> (bool, bool, bool) {
     let accmode = flags & libc::O_ACCMODE;
     let created = (flags & libc::O_CREAT) != 0;
     let trunc = (flags & libc::O_TRUNC) != 0;
     let is_write = accmode == libc::O_WRONLY || accmode == libc::O_RDWR || created || trunc;
     let is_read = accmode == libc::O_RDONLY || accmode == libc::O_RDWR;
-    PendingSyscall::Open {
-        path,
-        is_read,
-        is_write,
-        created,
-    }
+    (is_read, is_write, created)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -945,13 +1349,18 @@ fn resolve_tracee_path(pid: Pid, dirfd: i32, raw: &str, fallback_cwd: &Path) -> 
 }
 
 #[cfg(target_arch = "x86_64")]
-fn extract_npm_context(pid: Pid, envp_addr: usize) -> Option<String> {
+fn inspect_exec_env(
+    pid: Pid,
+    envp_addr: usize,
+    capture_env: bool,
+) -> (Option<String>, Vec<String>) {
     if envp_addr == 0 {
-        return None;
+        return (None, Vec::new());
     }
     let env_entries = read_string_array(pid, envp_addr, MAX_ENV_SCAN, MAX_ENV_BYTES);
     let mut lifecycle: Option<String> = None;
     let mut pkg_name: Option<String> = None;
+    let mut env_keys = Vec::new();
 
     for entry in env_entries {
         if let Some(val) = entry.strip_prefix("npm_lifecycle_event=") {
@@ -959,16 +1368,23 @@ fn extract_npm_context(pid: Pid, envp_addr: usize) -> Option<String> {
         } else if let Some(val) = entry.strip_prefix("npm_package_name=") {
             pkg_name = Some(val.to_string());
         }
-        if lifecycle.is_some() && pkg_name.is_some() {
+        if capture_env {
+            if let Some((key, _)) = entry.split_once('=') {
+                if !key.is_empty() && !is_internal_tattle_key(key) {
+                    env_keys.push(key.to_string());
+                }
+            }
+        } else if lifecycle.is_some() && pkg_name.is_some() {
             break;
         }
     }
 
-    match (lifecycle, pkg_name) {
+    let context_label = match (lifecycle, pkg_name) {
         (Some(ev), Some(pkg)) => Some(format!("{ev}: {pkg}")),
         (Some(ev), None) => Some(ev),
         _ => None,
-    }
+    };
+    (context_label, env_keys)
 }
 
 #[cfg(target_arch = "x86_64")]

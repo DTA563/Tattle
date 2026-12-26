@@ -2,7 +2,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
@@ -128,6 +128,8 @@ pub struct Policy {
     allow_read_set: GlobSet,
     allowed_write_set: GlobSet,
     ignore_exec_set: GlobSet,
+    env_sensitive_set: GlobSet,
+    env_allow_inherit_set: GlobSet,
     allowed_cidrs: Vec<IpNet>,
     home_dir: Option<PathBuf>,
 }
@@ -168,6 +170,10 @@ impl Policy {
             cwd,
             "processes.ignore_executables",
         )?;
+        let env_sensitive_set =
+            build_case_insensitive_globset(&config.env.sensitive_keys, "env.sensitive_keys")?;
+        let env_allow_inherit_set =
+            build_case_insensitive_globset(&config.env.allow_inherit, "env.allow_inherit")?;
 
         let mut allowed_cidrs = Vec::with_capacity(config.network.allowed_cidrs.len());
         for raw in &config.network.allowed_cidrs {
@@ -184,6 +190,8 @@ impl Policy {
             allow_read_set,
             allowed_write_set,
             ignore_exec_set,
+            env_sensitive_set,
+            env_allow_inherit_set,
             allowed_cidrs,
             home_dir,
         })
@@ -295,8 +303,163 @@ impl Policy {
         false
     }
 
+    pub fn is_sensitive_env_key(&self, key: &str) -> bool {
+        if crate::env_audit::is_internal_tattle_key(key) {
+            return false;
+        }
+        if self.env_allow_inherit_set.is_match(key) {
+            return false;
+        }
+        self.env_sensitive_set.is_match(key)
+    }
+
     pub fn home_dir(&self) -> Option<&Path> {
         self.home_dir.as_deref()
+    }
+
+    /// Synchronously evaluate a single live event against policy rules.
+    pub fn evaluate_single_event(
+        &self,
+        event: &TraceEvent,
+        cwd: &Path,
+    ) -> Option<EvaluatedFinding> {
+        let cwd_norm = normalize_lexical_path(Path::new("."), cwd);
+        let process_label = format!("pid:{}", event.pid());
+        self.evaluate_event_with_label(event, &cwd_norm, process_label)
+    }
+
+    fn evaluate_event_with_label(
+        &self,
+        event: &TraceEvent,
+        cwd_norm: &Path,
+        process_label: String,
+    ) -> Option<EvaluatedFinding> {
+        let pid = event.pid();
+        match event {
+            TraceEvent::FileRead {
+                path, succeeded, ..
+            } => {
+                let norm = normalize_lexical_path(cwd_norm, path);
+                let slash = path_to_slash_string(&norm);
+
+                // Always check deny_read (with allow_read override) BEFORE noise filters
+                // and even when the syscall failed with ENOENT/EACCES.
+                if let Some(rule) = self.match_deny_read(&slash) {
+                    let detail = if *succeeded {
+                        None
+                    } else {
+                        Some("attempted read".to_string())
+                    };
+                    Some(EvaluatedFinding {
+                        kind: FindingKind::SensitiveFileRead,
+                        disposition: Disposition::Flagged,
+                        target: slash,
+                        detail,
+                        process_label,
+                        pid,
+                        count: 1,
+                        rule: Some(rule.to_string()),
+                    })
+                } else {
+                    let _ = is_system_noise_read(&norm);
+                    None
+                }
+            }
+            TraceEvent::FileWrite {
+                path,
+                succeeded: true,
+                ..
+            } => {
+                let norm = normalize_lexical_path(cwd_norm, path);
+                if is_benign_device_write(&norm) {
+                    return None;
+                }
+                let slash = path_to_slash_string(&norm);
+                if !self.is_allowed_write(&slash, cwd_norm) {
+                    Some(EvaluatedFinding {
+                        kind: FindingKind::ExternalFileWrite,
+                        disposition: Disposition::Flagged,
+                        target: slash,
+                        detail: None,
+                        process_label,
+                        pid,
+                        count: 1,
+                        rule: Some("workspace.allow_write_inside_cwd".to_string()),
+                    })
+                } else {
+                    None
+                }
+            }
+            TraceEvent::FileDelete {
+                path,
+                succeeded: true,
+                ..
+            } => {
+                let norm = normalize_lexical_path(cwd_norm, path);
+                let slash = path_to_slash_string(&norm);
+                if !self.is_allowed_write(&slash, cwd_norm) {
+                    Some(EvaluatedFinding {
+                        kind: FindingKind::ExternalFileDelete,
+                        disposition: Disposition::Flagged,
+                        target: slash,
+                        detail: None,
+                        process_label,
+                        pid,
+                        count: 1,
+                        rule: Some("workspace.allow_write_inside_cwd".to_string()),
+                    })
+                } else {
+                    None
+                }
+            }
+            TraceEvent::NetConnect {
+                ip,
+                port,
+                proto,
+                hostname,
+                ..
+            } => {
+                let allowed = self.is_allowed_host(*ip, hostname.as_deref());
+                let detail = match hostname {
+                    Some(h) => format!("{h} ({proto})"),
+                    None => format!("unknown host ({proto})"),
+                };
+                Some(EvaluatedFinding {
+                    kind: FindingKind::OutboundNetwork,
+                    disposition: if allowed {
+                        Disposition::Allowed
+                    } else {
+                        Disposition::Flagged
+                    },
+                    target: format!("{ip}:{port}"),
+                    detail: Some(detail),
+                    process_label,
+                    pid,
+                    count: 1,
+                    rule: if allowed {
+                        Some("network.allowed_hosts".to_string())
+                    } else {
+                        None
+                    },
+                })
+            }
+            TraceEvent::EnvAccess { key, source, .. } => {
+                if !self.is_sensitive_env_key(key) {
+                    return None;
+                }
+                Some(EvaluatedFinding {
+                    kind: FindingKind::SensitiveEnvAccess,
+                    disposition: Disposition::Flagged,
+                    target: key.clone(),
+                    detail: Some(format!("{source:?}")),
+                    process_label,
+                    pid,
+                    count: 1,
+                    rule: Some("env.sensitive_keys".to_string()),
+                })
+            }
+            _ => None,
+        }
     }
 
     /// Evaluate all events in a `TraceSummary` and return deduplicated findings.
@@ -316,127 +479,29 @@ impl Policy {
                 .map(|p| p.display_label())
                 .unwrap_or_else(|| format!("pid:{pid}"));
 
-            match &recorded.event {
-                TraceEvent::FileRead {
-                    path, succeeded, ..
-                } => {
-                    let norm = normalize_lexical_path(&cwd_norm, path);
-                    let slash = path_to_slash_string(&norm);
-
-                    // Always check deny_read (with allow_read override) BEFORE noise filters
-                    // and even when the syscall failed with ENOENT/EACCES.
-                    if let Some(rule) = self.match_deny_read(&slash) {
-                        let detail = if *succeeded {
-                            None
-                        } else {
-                            Some("attempted read".to_string())
-                        };
-                        findings.push(EvaluatedFinding {
-                            kind: FindingKind::SensitiveFileRead,
-                            disposition: Disposition::Flagged,
-                            target: slash,
-                            detail,
-                            process_label,
-                            pid,
-                            count: 1,
-                            rule: Some(rule.to_string()),
-                        });
-                    } else if !*succeeded || is_system_noise_read(&norm) {
-                        continue;
-                    }
-                }
-                TraceEvent::FileWrite {
-                    path,
-                    succeeded: true,
-                    ..
-                } => {
-                    let norm = normalize_lexical_path(&cwd_norm, path);
-                    if is_benign_device_write(&norm) {
-                        continue;
-                    }
-                    let slash = path_to_slash_string(&norm);
-                    if !self.is_allowed_write(&slash, &cwd_norm) {
-                        findings.push(EvaluatedFinding {
-                            kind: FindingKind::ExternalFileWrite,
-                            disposition: Disposition::Flagged,
-                            target: slash,
-                            detail: None,
-                            process_label,
-                            pid,
-                            count: 1,
-                            rule: Some("workspace.allow_write_inside_cwd".to_string()),
-                        });
-                    }
-                }
-                TraceEvent::FileDelete {
-                    path,
-                    succeeded: true,
-                    ..
-                } => {
-                    let norm = normalize_lexical_path(&cwd_norm, path);
-                    let slash = path_to_slash_string(&norm);
-                    if !self.is_allowed_write(&slash, &cwd_norm) {
-                        findings.push(EvaluatedFinding {
-                            kind: FindingKind::ExternalFileDelete,
-                            disposition: Disposition::Flagged,
-                            target: slash,
-                            detail: None,
-                            process_label,
-                            pid,
-                            count: 1,
-                            rule: Some("workspace.allow_write_inside_cwd".to_string()),
-                        });
-                    }
-                }
-                TraceEvent::NetConnect {
-                    ip,
-                    port,
-                    proto,
-                    hostname,
-                    ..
-                } => {
-                    let allowed = self.is_allowed_host(*ip, hostname.as_deref());
-                    let detail = match hostname {
-                        Some(h) => format!("{h} ({proto})"),
-                        None => format!("unknown host ({proto})"),
-                    };
-                    findings.push(EvaluatedFinding {
-                        kind: FindingKind::OutboundNetwork,
-                        disposition: if allowed {
-                            Disposition::Allowed
-                        } else {
-                            Disposition::Flagged
-                        },
-                        target: format!("{ip}:{port}"),
-                        detail: Some(detail),
-                        process_label,
-                        pid,
-                        count: 1,
-                        rule: if allowed {
-                            Some("network.allowed_hosts".to_string())
-                        } else {
-                            None
-                        },
-                    });
-                }
-                TraceEvent::EnvAccess { key, source, .. } => {
-                    findings.push(EvaluatedFinding {
-                        kind: FindingKind::SensitiveEnvAccess,
-                        disposition: Disposition::Flagged,
-                        target: key.clone(),
-                        detail: Some(format!("{source:?}")),
-                        process_label,
-                        pid,
-                        count: 1,
-                        rule: None,
-                    });
-                }
-                _ => {}
+            if let Some(finding) =
+                self.evaluate_event_with_label(&recorded.event, &cwd_norm, process_label)
+            {
+                findings.push(finding);
             }
         }
 
         deduplicate_findings(findings)
     }
+}
+
+fn build_case_insensitive_globset(patterns: &[String], field_name: &str) -> Result<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    for pattern in patterns {
+        let glob = GlobBuilder::new(pattern)
+            .case_insensitive(true)
+            .build()
+            .with_context(|| format!("invalid {field_name} glob: {pattern}"))?;
+        builder.add(glob);
+    }
+    builder
+        .build()
+        .with_context(|| format!("failed to compile {field_name} glob set"))
 }
 
 fn build_globset(
@@ -572,5 +637,76 @@ sensitive_keys = ["MY_SECRET_*"]
         let mut cfg = PolicyConfig::default();
         cfg.network.allowed_cidrs.push("not-a-cidr".to_string());
         assert!(Policy::from_config(cfg).is_err());
+    }
+
+    #[test]
+    fn env_key_matching_is_case_insensitive_and_respects_allow_inherit_and_internal_keys() {
+        let mut cfg = PolicyConfig::default();
+        cfg.env.allow_inherit.push("aws_region".to_string());
+        cfg.env.allow_inherit.push("PUBLIC_*_TOKEN".to_string());
+        let policy = Policy::from_config(cfg).unwrap();
+
+        assert!(policy.is_sensitive_env_key("AWS_SECRET_ACCESS_KEY"));
+        assert!(policy.is_sensitive_env_key("aws_secret_access_key"));
+        assert!(policy.is_sensitive_env_key("my_api_key"));
+        assert!(policy.is_sensitive_env_key("GITHUB_TOKEN"));
+        assert!(!policy.is_sensitive_env_key("AWS_REGION"));
+        assert!(!policy.is_sensitive_env_key("public_demo_token"));
+        assert!(!policy.is_sensitive_env_key("TATTLE_SECRET_TOKEN"));
+        assert!(!policy.is_sensitive_env_key("TATTLE_ENV_PIPE_FD"));
+        assert!(!policy.is_sensitive_env_key("HOME"));
+    }
+
+    #[test]
+    fn evaluate_and_evaluate_single_event_filter_env_access() {
+        use crate::events::{EnvAccessSource, RecordedEvent};
+        use std::collections::BTreeMap;
+
+        let policy = Policy::default_policy().unwrap();
+        let cwd = Path::new("/tmp/proj");
+
+        let benign_env = TraceEvent::EnvAccess {
+            pid: 42,
+            key: "PATH".to_string(),
+            source: EnvAccessSource::GetenvCall,
+        };
+        let sensitive_env = TraceEvent::EnvAccess {
+            pid: 42,
+            key: "AWS_SECRET_ACCESS_KEY".to_string(),
+            source: EnvAccessSource::ExecEnv,
+        };
+
+        assert!(policy.evaluate_single_event(&benign_env, cwd).is_none());
+        let single = policy
+            .evaluate_single_event(&sensitive_env, cwd)
+            .expect("expected finding for sensitive env key");
+        assert_eq!(single.kind, FindingKind::SensitiveEnvAccess);
+        assert_eq!(single.disposition, Disposition::Flagged);
+        assert_eq!(single.target, "AWS_SECRET_ACCESS_KEY");
+        assert_eq!(single.rule.as_deref(), Some("env.sensitive_keys"));
+
+        let summary = TraceSummary {
+            root_pid: 42,
+            command: vec!["python3".to_string()],
+            child_process_count: 0,
+            exit_code: 0,
+            events: vec![
+                RecordedEvent {
+                    seq: 0,
+                    timestamp_ms: 0,
+                    event: benign_env,
+                },
+                RecordedEvent {
+                    seq: 1,
+                    timestamp_ms: 1,
+                    event: sensitive_env,
+                },
+            ],
+            processes: BTreeMap::new(),
+        };
+        let findings = policy.evaluate(&summary, cwd);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].target, "AWS_SECRET_ACCESS_KEY");
+        assert_eq!(findings[0].rule.as_deref(), Some("env.sensitive_keys"));
     }
 }
