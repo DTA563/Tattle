@@ -71,6 +71,7 @@ pub fn default_tracer(backend: Option<&str>) -> Result<Box<dyn Tracer>, TracerEr
         return match requested {
             #[cfg(target_os = "linux")]
             "ptrace" => Ok(Box::new(linux_ptrace::LinuxPtraceTracer::new())),
+            #[cfg(not(target_os = "linux"))]
             "ptrace" => Err(TracerError::UnsupportedPlatform(
                 "ptrace backend is only available on Linux",
             )),
