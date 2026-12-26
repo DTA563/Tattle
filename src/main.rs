@@ -4,6 +4,7 @@ use anyhow::Result;
 use clap::Parser;
 use tattle::cli::{Cli, Commands, RunArgs};
 use tattle::export::{json::write_json_report, sarif::write_sarif_report};
+use tattle::interactive::InteractiveGate;
 use tattle::policy::Policy;
 use tattle::reporter::{count_flagged, render_terminal_report, ReportOptions};
 use tattle::tracer::{default_tracer, TracerConfig};
@@ -26,17 +27,18 @@ fn try_main() -> Result<i32> {
 }
 
 fn run_command(args: RunArgs) -> Result<i32> {
-    if args.interactive {
-        eprintln!(
-            "tattle: note: --interactive mode is planned for Phase 3; running in observe mode."
-        );
-    }
-
     let cwd = std::env::current_dir()?;
     let policy = Policy::load_or_default(args.policy.as_deref(), &cwd)?;
 
     let mut config = TracerConfig::new(args.cmd.clone(), cwd.clone());
     config.backend = args.backend.clone();
+    config.capture_env = args.audit_env;
+    config.scrub_env = args.scrub_env;
+
+    if args.interactive {
+        let gate = InteractiveGate::new(policy.clone(), args.policy.clone(), cwd.clone());
+        config.decision_hook = Some(gate.into_decision_hook());
+    }
 
     let mut tracer = default_tracer(args.backend.as_deref())?;
     let summary = tracer.run(&config)?;
