@@ -51,20 +51,28 @@ def main() -> int:
                 stderr=subprocess.DEVNULL,
             )
 
-        # 3. Broken pipe write (SIGPIPE)
-        prev = signal.signal(signal.SIGPIPE, signal.SIG_DFL) if hasattr(signal, "SIGPIPE") else None
+        # 3. Broken pipe write (verifies SIGPIPE forwarding without hanging)
+        r_fd, w_fd = os.pipe()
+        os.close(r_fd)
         try:
-            r_fd, w_fd = os.pipe()
-            os.close(r_fd)
-            try:
-                os.write(w_fd, b"x")
-            except BrokenPipeError:
-                pass
-            finally:
-                os.close(w_fd)
+            os.write(w_fd, b"x")
+        except BrokenPipeError:
+            pass
         finally:
-            if prev is not None:
-                signal.signal(signal.SIGPIPE, prev)
+            os.close(w_fd)
+
+        # Verify SIGPIPE with SIG_DFL is genuinely forwarded by ptrace to a child
+        if hasattr(signal, "SIGPIPE"):
+            child = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os, signal; signal.signal(signal.SIGPIPE, signal.SIG_DFL); r, w = os.pipe(); os.close(r); os.write(w, b'x')",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            assert child.returncode == -signal.SIGPIPE, f"expected -SIGPIPE, got {child.returncode}"
 
     return 0
 
