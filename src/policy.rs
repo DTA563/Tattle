@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
 use crate::events::{Disposition, EvaluatedFinding, FindingKind, TraceEvent, TraceSummary};
@@ -15,6 +16,7 @@ use crate::normalizer::{
 pub struct WorkspacePolicy {
     pub allow_write_inside_cwd: bool,
     pub allow_temp_dir: bool,
+    pub allowed_write_paths: Vec<String>,
 }
 
 impl Default for WorkspacePolicy {
@@ -22,6 +24,7 @@ impl Default for WorkspacePolicy {
         Self {
             allow_write_inside_cwd: true,
             allow_temp_dir: true,
+            allowed_write_paths: Vec::new(),
         }
     }
 }
@@ -30,6 +33,7 @@ impl Default for WorkspacePolicy {
 #[serde(default)]
 pub struct SensitivePathsPolicy {
     pub deny_read: Vec<String>,
+    pub allow_read: Vec<String>,
 }
 
 impl Default for SensitivePathsPolicy {
@@ -44,6 +48,11 @@ impl Default for SensitivePathsPolicy {
                 "~/.pypirc".to_string(),
                 "~/.netrc".to_string(),
             ],
+            allow_read: vec![
+                "**/.env.example".to_string(),
+                "**/.env.sample".to_string(),
+                "**/.env.template".to_string(),
+            ],
         }
     }
 }
@@ -52,6 +61,7 @@ impl Default for SensitivePathsPolicy {
 #[serde(default)]
 pub struct NetworkPolicy {
     pub allowed_hosts: Vec<String>,
+    pub allowed_cidrs: Vec<String>,
     pub allow_loopback: bool,
 }
 
@@ -64,7 +74,37 @@ impl Default for NetworkPolicy {
                 "files.pythonhosted.org".to_string(),
                 "github.com".to_string(),
             ],
+            allowed_cidrs: Vec::new(),
             allow_loopback: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ProcessesPolicy {
+    pub ignore_executables: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EnvPolicy {
+    pub sensitive_keys: Vec<String>,
+    pub allow_inherit: Vec<String>,
+}
+
+impl Default for EnvPolicy {
+    fn default() -> Self {
+        Self {
+            sensitive_keys: vec![
+                "*_SECRET*".to_string(),
+                "*_TOKEN*".to_string(),
+                "*_API_KEY*".to_string(),
+                "AWS_*".to_string(),
+                "NPM_TOKEN".to_string(),
+                "GITHUB_TOKEN".to_string(),
+            ],
+            allow_inherit: Vec::new(),
         }
     }
 }
@@ -75,6 +115,8 @@ pub struct PolicyConfig {
     pub workspace: WorkspacePolicy,
     pub sensitive_paths: SensitivePathsPolicy,
     pub network: NetworkPolicy,
+    pub processes: ProcessesPolicy,
+    pub env: EnvPolicy,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +124,10 @@ pub struct Policy {
     pub config: PolicyConfig,
     deny_read_set: GlobSet,
     deny_read_patterns: Vec<String>,
+    allow_read_set: GlobSet,
+    allowed_write_set: GlobSet,
+    ignore_exec_set: GlobSet,
+    allowed_cidrs: Vec<IpNet>,
     home_dir: Option<PathBuf>,
 }
 
@@ -91,26 +137,53 @@ impl Policy {
     }
 
     pub fn from_config(config: PolicyConfig) -> Result<Self> {
+        Self::from_config_with_cwd(config, None)
+    }
+
+    pub fn from_config_with_cwd(config: PolicyConfig, cwd: Option<&Path>) -> Result<Self> {
         let home_dir = dirs::home_dir();
-        let mut builder = GlobSetBuilder::new();
-        let mut expanded_patterns = Vec::with_capacity(config.sensitive_paths.deny_read.len());
 
-        for pattern in &config.sensitive_paths.deny_read {
-            let expanded = expand_tilde(pattern, home_dir.as_deref());
-            let glob = Glob::new(&expanded)
-                .with_context(|| format!("invalid sensitive_paths.deny_read glob: {pattern}"))?;
-            builder.add(glob);
-            expanded_patterns.push(pattern.clone());
+        let (deny_read_set, deny_read_patterns) = build_globset(
+            &config.sensitive_paths.deny_read,
+            home_dir.as_deref(),
+            cwd,
+            "sensitive_paths.deny_read",
+        )?;
+        let (allow_read_set, _) = build_globset(
+            &config.sensitive_paths.allow_read,
+            home_dir.as_deref(),
+            cwd,
+            "sensitive_paths.allow_read",
+        )?;
+        let (allowed_write_set, _) = build_globset(
+            &config.workspace.allowed_write_paths,
+            home_dir.as_deref(),
+            cwd,
+            "workspace.allowed_write_paths",
+        )?;
+        let (ignore_exec_set, _) = build_globset(
+            &config.processes.ignore_executables,
+            home_dir.as_deref(),
+            cwd,
+            "processes.ignore_executables",
+        )?;
+
+        let mut allowed_cidrs = Vec::with_capacity(config.network.allowed_cidrs.len());
+        for raw in &config.network.allowed_cidrs {
+            let parsed: IpNet = raw
+                .parse()
+                .with_context(|| format!("invalid network.allowed_cidrs entry: {raw}"))?;
+            allowed_cidrs.push(parsed);
         }
-
-        let deny_read_set = builder
-            .build()
-            .context("failed to compile sensitive path glob set")?;
 
         Ok(Self {
             config,
             deny_read_set,
-            deny_read_patterns: expanded_patterns,
+            deny_read_patterns,
+            allow_read_set,
+            allowed_write_set,
+            ignore_exec_set,
+            allowed_cidrs,
             home_dir,
         })
     }
@@ -120,10 +193,27 @@ impl Policy {
             .with_context(|| format!("failed to read policy file {}", path.display()))?;
         let config: PolicyConfig = toml::from_str(&raw)
             .with_context(|| format!("failed to parse TOML policy file {}", path.display()))?;
-        Self::from_config(config)
+        let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+        Self::from_config_with_cwd(config, base_dir)
+    }
+
+    /// Load an explicit policy path, auto-discover `<cwd>/.tattle.toml`, or fall back to defaults.
+    pub fn load_or_default(explicit: Option<&Path>, cwd: &Path) -> Result<Self> {
+        if let Some(path) = explicit {
+            return Self::load_from_path(path);
+        }
+        let discovered = cwd.join(".tattle.toml");
+        if discovered.is_file() {
+            return Self::load_from_path(&discovered);
+        }
+        Self::default_policy()
     }
 
     pub fn match_deny_read(&self, normalized_slash: &str) -> Option<&str> {
+        // Explicit allow_read exceptions always take precedence over deny_read.
+        if self.allow_read_set.is_match(normalized_slash) {
+            return None;
+        }
         let matches = self.deny_read_set.matches(normalized_slash);
         matches
             .first()
@@ -164,6 +254,10 @@ impl Policy {
             }
         }
 
+        if self.allowed_write_set.is_match(normalized_slash) {
+            return true;
+        }
+
         false
     }
 
@@ -172,16 +266,35 @@ impl Policy {
             return true;
         }
 
+        if self.allowed_cidrs.iter().any(|cidr| cidr.contains(&ip)) {
+            return true;
+        }
+
         if let Some(host) = hostname {
             let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
             for allowed in &self.config.network.allowed_hosts {
-                let pat = allowed.trim_end_matches('.').to_ascii_lowercase();
-                if host_lc == pat {
+                if host_matches_pattern(&host_lc, allowed) {
                     return true;
                 }
             }
         }
 
+        false
+    }
+
+    fn is_ignored_process(&self, comm: &str, argv0: Option<&str>) -> bool {
+        if self.ignore_exec_set.is_empty() {
+            return false;
+        }
+        if self.ignore_exec_set.is_match(comm) {
+            return true;
+        }
+        if let Some(arg) = argv0 {
+            let slash = arg.replace('\\', "/");
+            if self.ignore_exec_set.is_match(&slash) {
+                return true;
+            }
+        }
         false
     }
 
@@ -196,9 +309,13 @@ impl Policy {
 
         for recorded in &summary.events {
             let pid = recorded.event.pid();
-            let process_label = summary
-                .processes
-                .get(&pid)
+            let proc_info = summary.processes.get(&pid);
+            if let Some(info) = proc_info {
+                if self.is_ignored_process(&info.comm, info.argv.first().map(String::as_str)) {
+                    continue;
+                }
+            }
+            let process_label = proc_info
                 .map(|p| p.display_label())
                 .unwrap_or_else(|| format!("pid:{pid}"));
 
@@ -209,7 +326,8 @@ impl Policy {
                     let norm = normalize_lexical_path(&cwd_norm, path);
                     let slash = path_to_slash_string(&norm);
 
-                    // Always check deny_read BEFORE system noise filters and even on ENOENT/EACCES.
+                    // Always check deny_read (with allow_read override) BEFORE noise filters
+                    // and even when the syscall failed with ENOENT/EACCES.
                     if let Some(rule) = self.match_deny_read(&slash) {
                         let detail = if *succeeded {
                             None
@@ -321,7 +439,28 @@ impl Policy {
     }
 }
 
-fn expand_tilde(pattern: &str, home_dir: Option<&Path>) -> String {
+fn build_globset(
+    patterns: &[String],
+    home_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    field_name: &str,
+) -> Result<(GlobSet, Vec<String>)> {
+    let mut builder = GlobSetBuilder::new();
+    let mut originals = Vec::with_capacity(patterns.len());
+    for pattern in patterns {
+        let expanded = expand_pattern(pattern, home_dir, cwd);
+        let glob = Glob::new(&expanded)
+            .with_context(|| format!("invalid {field_name} glob: {pattern}"))?;
+        builder.add(glob);
+        originals.push(pattern.clone());
+    }
+    let set = builder
+        .build()
+        .with_context(|| format!("failed to compile {field_name} glob set"))?;
+    Ok((set, originals))
+}
+
+fn expand_pattern(pattern: &str, home_dir: Option<&Path>, cwd: Option<&Path>) -> String {
     let normalized = pattern.replace('\\', "/");
     if let Some(rest) = normalized.strip_prefix("~/") {
         if let Some(home) = home_dir {
@@ -329,24 +468,109 @@ fn expand_tilde(pattern: &str, home_dir: Option<&Path>) -> String {
             return format!("{home_slash}/{rest}");
         }
     }
+    if let Some(rest) = normalized.strip_prefix("./") {
+        if let Some(dir) = cwd {
+            let dir_slash = path_to_slash_string(dir);
+            return format!("{dir_slash}/{rest}");
+        }
+    }
     normalized
+}
+
+/// Match an already-lowercased hostname against an exact host or `*.domain` wildcard.
+pub fn host_matches_pattern(host_lc: &str, pattern: &str) -> bool {
+    let pat = pattern.trim_end_matches('.').to_ascii_lowercase();
+    if let Some(suffix) = pat.strip_prefix("*.") {
+        host_lc.len() > suffix.len()
+            && host_lc.ends_with(suffix)
+            && host_lc.as_bytes()[host_lc.len() - suffix.len() - 1] == b'.'
+    } else {
+        host_lc == pat
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[test]
-    fn default_policy_matches_env_and_ssh() {
+    fn default_policy_matches_env_and_ssh_and_allows_env_example() {
         let policy = Policy::default_policy().unwrap();
         assert!(policy.match_deny_read("/home/dave/app/.env").is_some());
         assert!(policy.match_deny_read("/home/dave/app/.env.test").is_some());
         assert!(policy
             .match_deny_read("/home/dave/app/.env.production")
             .is_some());
+        assert!(policy
+            .match_deny_read("/home/dave/app/.env.example")
+            .is_none());
+        assert!(policy
+            .match_deny_read("/home/dave/app/.env.sample")
+            .is_none());
         if let Some(home) = policy.home_dir() {
             let ssh = format!("{}/.ssh/id_rsa", path_to_slash_string(home));
             assert!(policy.match_deny_read(&ssh).is_some());
         }
+    }
+
+    #[test]
+    fn wildcard_host_matching_rejects_suffix_spoofing() {
+        assert!(host_matches_pattern("registry.npmjs.org", "*.npmjs.org"));
+        assert!(host_matches_pattern("a.b.npmjs.org", "*.npmjs.org"));
+        assert!(!host_matches_pattern("npmjs.org", "*.npmjs.org"));
+        assert!(!host_matches_pattern("evilnpmjs.org", "*.npmjs.org"));
+        assert!(host_matches_pattern("github.com", "github.com"));
+    }
+
+    #[test]
+    fn loads_full_toml_policy_with_cidrs_and_process_ignores() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let policy_path = dir.path().join(".tattle.toml");
+        std::fs::write(
+            &policy_path,
+            r#"
+[workspace]
+allow_write_inside_cwd = true
+allow_temp_dir = false
+allowed_write_paths = ["/opt/cache/**"]
+
+[sensitive_paths]
+deny_read = ["**/*.pem"]
+allow_read = ["**/public.pem"]
+
+[network]
+allowed_hosts = ["*.npmjs.org", "github.com"]
+allowed_cidrs = ["10.0.0.0/8"]
+allow_loopback = false
+
+[processes]
+ignore_executables = ["trusted-helper"]
+
+[env]
+sensitive_keys = ["MY_SECRET_*"]
+"#,
+        )
+        .unwrap();
+
+        let policy = Policy::load_or_default(None, dir.path()).unwrap();
+        assert!(policy.match_deny_read("/app/private.pem").is_some());
+        assert!(policy.match_deny_read("/app/public.pem").is_none());
+        assert!(policy.is_allowed_write("/opt/cache/item.bin", dir.path()));
+        assert!(!policy.is_allowed_write("/etc/hosts", dir.path()));
+        assert!(policy.is_allowed_host(IpAddr::V4(Ipv4Addr::new(10, 42, 0, 9)), None));
+        assert!(!policy.is_allowed_host(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), None));
+        assert!(policy.is_allowed_host(
+            IpAddr::V4(Ipv4Addr::new(104, 16, 25, 34)),
+            Some("registry.npmjs.org")
+        ));
+        assert!(policy.is_ignored_process("trusted-helper", None));
+    }
+
+    #[test]
+    fn rejects_invalid_cidr_in_policy() {
+        let mut cfg = PolicyConfig::default();
+        cfg.network.allowed_cidrs.push("not-a-cidr".to_string());
+        assert!(Policy::from_config(cfg).is_err());
     }
 }

@@ -32,10 +32,7 @@ fn run_command(args: RunArgs) -> Result<i32> {
     }
 
     let cwd = std::env::current_dir()?;
-    let policy = match &args.policy {
-        Some(path) => Policy::load_from_path(path)?,
-        None => Policy::default_policy()?,
-    };
+    let policy = Policy::load_or_default(args.policy.as_deref(), &cwd)?;
 
     let mut config = TracerConfig::new(args.cmd.clone(), cwd.clone());
     config.backend = args.backend.clone();
