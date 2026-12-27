@@ -54,9 +54,9 @@ mod shim {
             return ptr::null_mut();
         }
         while !(*envp).is_null() {
-            let entry = *envp as *const u8;
+            let entry = (*envp).cast::<u8>();
             if bytes_eq(entry, name, name_len) && *entry.add(name_len) == b'=' {
-                return entry.add(name_len + 1) as *mut libc::c_char;
+                return entry.add(name_len + 1).cast::<libc::c_char>().cast_mut();
             }
             envp = envp.add(1);
         }
@@ -68,7 +68,7 @@ mod shim {
         if val.is_null() {
             return None;
         }
-        let mut p = val as *const u8;
+        let mut p = val.cast::<u8>();
         let mut saw_digit = false;
         let mut acc: u32 = 0;
         while *p != 0 {
@@ -131,7 +131,7 @@ mod shim {
         if name.is_null() {
             return ptr::null_mut();
         }
-        let name_bytes = name as *const u8;
+        let name_bytes = name.cast::<u8>();
         let name_len = cstr_len(name);
         if name_len == 0 || has_byte(name_bytes, name_len, b'=') {
             return ptr::null_mut();
