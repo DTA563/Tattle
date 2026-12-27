@@ -1,5 +1,6 @@
 /target
 *.trace.json
 *.sarif
+tattle_supply_chain_behavior_monitor_spec.md
 .DS_Store
 Thumbs.db
