@@ -290,9 +290,21 @@ impl DnsCache {
         let Some(parsed) = parse_dns_packet(buf) else {
             return Vec::new();
         };
+        self.ingest_records(parsed.records)
+    }
 
+    /// Parse one or more NUL-delimited `systemd-resolved` varlink JSON responses,
+    /// update the cache, and return newly learned `(hostname, resolved_ips)` groups.
+    pub fn ingest_varlink(&mut self, buf: &[u8]) -> Vec<(String, Vec<IpAddr>)> {
+        let Some(parsed) = parse_varlink_resolve_response(buf) else {
+            return Vec::new();
+        };
+        self.ingest_records(parsed.records)
+    }
+
+    fn ingest_records(&mut self, records: Vec<(String, IpAddr)>) -> Vec<(String, Vec<IpAddr>)> {
         let mut new_by_host: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
-        for (host, ip) in parsed.records {
+        for (host, ip) in records {
             // Preserve the first (highest-priority, e.g. QNAME) mapping for each IP.
             self.insert(ip, host.clone());
             if self.seen_lookups.insert((host.clone(), ip)) {
@@ -301,6 +313,87 @@ impl DnsCache {
         }
 
         new_by_host.into_iter().collect()
+    }
+}
+
+/// Parse NUL-delimited `systemd-resolved` varlink JSON responses from
+/// `/run/systemd/resolve/io.systemd.Resolve`.
+pub fn parse_varlink_resolve_response(buf: &[u8]) -> Option<ParsedDnsPacket> {
+    let mut queries = Vec::new();
+    let mut records = Vec::new();
+    let mut seen: HashSet<(String, IpAddr)> = HashSet::new();
+
+    for frame in buf.split(|&b| b == 0) {
+        if frame.is_empty() {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(frame) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
+            continue;
+        };
+        let Some(params) = val.get("parameters") else {
+            continue;
+        };
+        let Some(raw_name) = params
+            .get("name")
+            .or_else(|| params.get("canonicalName"))
+            .or_else(|| params.get("hostname"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        let host = raw_name.trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            continue;
+        }
+        let Some(addresses) = params.get("addresses").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+
+        let mut added_any = false;
+        for entry in addresses {
+            let Some(family) = entry.get("family").and_then(serde_json::Value::as_u64) else {
+                continue;
+            };
+            let Some(bytes_val) = entry.get("address").and_then(serde_json::Value::as_array) else {
+                continue;
+            };
+            let bytes: Option<Vec<u8>> = bytes_val
+                .iter()
+                .map(|b| b.as_u64().and_then(|n| u8::try_from(n).ok()))
+                .collect();
+            let Some(bytes) = bytes else {
+                continue;
+            };
+            let ip = match (family, bytes.as_slice()) {
+                (2, [a, b, c, d]) => IpAddr::V4(Ipv4Addr::new(*a, *b, *c, *d)),
+                (10, octets) if octets.len() == 16 => {
+                    let Ok(arr): Result<[u8; 16], _> = octets.try_into() else {
+                        continue;
+                    };
+                    let v6 = Ipv6Addr::from(arr);
+                    v6.to_ipv4_mapped()
+                        .map(IpAddr::V4)
+                        .unwrap_or(IpAddr::V6(v6))
+                }
+                _ => continue,
+            };
+            if seen.insert((host.clone(), ip)) {
+                records.push((host.clone(), ip));
+                added_any = true;
+            }
+        }
+        if added_any && !queries.contains(&host) {
+            queries.push(host);
+        }
+    }
+
+    if records.is_empty() {
+        None
+    } else {
+        Some(ParsedDnsPacket { queries, records })
     }
 }
 
@@ -440,5 +533,34 @@ nameserver 8.8.8.8
         let servers = parse_resolv_conf(resolv);
         assert!(servers.contains(&IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53))));
         assert!(servers.contains(&IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+    }
+
+    #[test]
+    fn parses_varlink_resolve_ipv4_ipv6_and_mapped_responses() {
+        let frame1 = br#"{"parameters":{"name":"github.com.","addresses":[{"family":2,"address":[140,82,121,4]},{"family":10,"address":[0,0,0,0,0,0,0,0,0,0,255,255,140,82,121,5]}]}}"#;
+        let frame2 = br#"{"parameters":{"canonicalName":"pypi.org","addresses":[{"family":10,"address":[42,4,78,66,0,0,0,0,0,0,0,0,0,0,2,35]}]}}"#;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"not-json\0");
+        buf.extend_from_slice(frame1);
+        buf.push(0);
+        buf.extend_from_slice(frame2);
+        buf.push(0);
+
+        let mut cache = DnsCache::new();
+        let learned = cache.ingest_varlink(&buf);
+        assert_eq!(learned.len(), 2);
+        assert_eq!(
+            cache.lookup(&IpAddr::V4(Ipv4Addr::new(140, 82, 121, 4))),
+            Some("github.com")
+        );
+        assert_eq!(
+            cache.lookup(&IpAddr::V4(Ipv4Addr::new(140, 82, 121, 5))),
+            Some("github.com")
+        );
+        let expected_v6 = IpAddr::V6(Ipv6Addr::from([
+            42, 4, 78, 66, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 35,
+        ]));
+        assert_eq!(cache.lookup(&expected_v6), Some("pypi.org"));
+        assert!(parse_varlink_resolve_response(b"{bad\0").is_none());
     }
 }
