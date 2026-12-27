@@ -1,0 +1,36 @@
+name: Bug report
+description: Report a tracing bug, false positive, crash, or platform issue.
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System and Architecture
+      options:
+        - Linux (x86_64)
+        - Linux (aarch64)
+        - macOS (arm64)
+        - macOS (x86_64)
+        - Windows (x64)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Tattle version
+      placeholder: "0.4.0"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Command run and expected vs. actual output.
+      placeholder: "tattle run --strict -- ..."
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant output or trace excerpt
+      render: text

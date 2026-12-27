@@ -1,5 +1,9 @@
 # Tattle
 
+[![CI](https://github.com/DTA563/Tattle/actions/workflows/ci.yml/badge.svg)](https://github.com/DTA563/Tattle/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/DTA563/Tattle)](https://github.com/DTA563/Tattle/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Run `npm install`, `pip install`, or any untrusted script under a microscope. Tattle is a lightweight, zero-daemon CLI wrapper that traces child processes at the OS level and flags sensitive file reads, writes outside the workspace, secret environment access, and unexpected outbound network connections.
 
 ## Quick Start
@@ -24,22 +28,58 @@ tattle run --scrub-env -- ./setup.sh
 tattle run --interactive -- ./setup.sh
 ```
 
-## Features (v0.3.0)
+## Installation
+
+### Prebuilt Binaries (Recommended)
+
+Download the archive for your platform from [GitHub Releases](https://github.com/DTA563/Tattle/releases), verify it against `SHA256SUMS.txt`, and extract `tattle` together with its companion tracing library into the same directory.
+
+### cargo-binstall
+
+```bash
+cargo binstall tattle
+```
+
+### Homebrew (macOS) & Scoop (Windows)
+
+Template manifests live under `packaging/homebrew/tattle.rb` and `packaging/scoop/tattle.json` (ready to point at a tap or bucket after updating the release SHA-256 hash).
+
+### From Source
+
+```bash
+cargo build --release --workspace
+```
+
+Keep `tattle` alongside its platform library (`libtattle_linux_env_preload.so`, `libtattle_macos_preload.dylib`, or `tattle_win_hook.dll`).
+
+## GitHub Actions Usage
+
+```yaml
+- name: Trace npm install with Tattle
+  uses: DTA563/Tattle@v0.4.0
+  with:
+    command: "npm install"
+    policy: ".tattle.toml"
+    strict: "true"
+    sarif-out: "tattle-results.sarif"
+```
+
+## Features (v0.4.0)
 
 - **Cross-platform tracing without daemons:**
-  - **Linux (x86_64):** `ptrace` tracer (no root required) following `fork`, `vfork`, `clone`, and `execve` across multi-threaded child processes with strict signal forwarding (`SIGCHLD`, `SIGPIPE`, etc.) and active syscall blocking (`EACCES` / `ECONNREFUSED`).
+  - **Linux (x86_64 & aarch64):** `ptrace` tracer (no root required) with a classic BPF `SECCOMP_RET_TRACE` fast-path (opt out with `TATTLE_NO_SECCOMP=1`), following `fork`, `vfork`, `clone`, and `execve` across multi-threaded child processes with strict signal forwarding (`SIGCHLD`, `SIGPIPE`, etc.) and active syscall blocking (`EACCES` / `ECONNREFUSED`).
   - **Windows (x64):** Unprivileged PE IAT hooking DLL (`tattle_win_hook.dll`) over a multi-instance duplex named pipe with child propagation, Job Object cleanup, and optional elevated `--backend etw`.
-  - **macOS (Apple Silicon / Intel):** Non-root Mach-O `__DATA,__interpose` dylib (`libtattle_macos_preload.dylib`) with ARM64-safe variadic `open`/`openat` shims, SIP warnings for system binaries, and optional root `--backend fs-usage`.
-- **DNS-to-IP hostname correlation:** Parses RFC 1035 DNS wire responses (`A`, `AAAA`, and `CNAME` chains) on port 53 plus system hosts files so outbound IPs map back to domain names.
+  - **macOS (arm64):** Non-root Mach-O `__DATA,__interpose` dylib (`libtattle_macos_preload.dylib`) with ARM64-safe variadic `open`/`openat` shims, constructor readiness gating, SIP warnings for system binaries, and optional root `--backend fs-usage`.
+- **DNS-to-IP hostname correlation:** Parses RFC 1035 DNS wire responses (`A`, `AAAA`, and `CNAME` chains) on port 53, `systemd-resolved` varlink JSON over `AF_UNIX` (`/run/systemd/resolve/io.systemd.Resolve`), and system hosts files.
 - **Environment variable auditing and scrubbing:** Flags sensitive key exposure (`execve` / root env) and runtime reads (`LD_PRELOAD` `getenv`/`secure_getenv` on Linux, hook shims on Windows/macOS) with optional `--scrub-env`.
 - **Interactive enforcement (`--interactive`):** Synchronous allow/deny gating that blocks denied file opens and network connects in real time and can persist approvals directly to `.tattle.toml`.
-- **Policy engine (`.tattle.toml`):** Auto-discovers `./.tattle.toml` or loads `--policy <path>` with workspace write rules, `deny_read` / `allow_read` glob overrides, exact and wildcard hosts (`*.npmjs.org`), CIDR allowlists, process ignores, and `[env]` rules.
+- **Policy engine (`.tattle.toml`):** Auto-discovers `./.tattle.toml` or loads `--policy <path>` with workspace write rules, `deny_read` / `allow_read` glob overrides, exact and wildcard hosts (`*.npmjs.org`, `pypi.org`, `crates.io`), CIDR allowlists, process ignores, and `[env]` rules.
 - **Structured CI exports:** Versioned JSON trace export (`--json-out`) and SARIF v2.1.0 output (`--sarif-out`) with stable rule IDs (`TATTLE001` through `TATTLE005`).
 
 ## Example Output
 
 ```text
-Tattle v0.3.0 | Tracing: `npm install` (PID 48210, 14 child processes)
+Tattle v0.4.0 | Tracing: `npm install` (PID 48210, 14 child processes)
 ───────────────────────────────────────────────────────────────────────────────
 SENSITIVE FILE READS (Outside Policy)
   • /home/dave/.aws/credentials  (read by: node [postinstall: sketchy-pkg])  [FLAGGED]
@@ -59,9 +99,9 @@ Verdict: 3 FLAGGED EVENTS | Exit Code: 1 (strict mode)
 
 | Platform | Default Backend | Optional Backend | Status |
 | :--- | :--- | :--- | :--- |
-| Linux (x86_64) | `ptrace` (no root) | `--audit-env` (`LD_PRELOAD` shim) | Supported (v0.3.0) |
-| Windows (x64) | `win-shim` (IAT hook DLL, no admin) | `--backend etw` (admin) | Supported (v0.3.0) |
-| macOS (arm64 / x64) | `macos-shim` (`__DATA,__interpose`, no root) | `--backend fs-usage` (root) | Supported (v0.3.0) |
+| Linux (x86_64 & aarch64) | `ptrace` + `seccomp-bpf` (no root) | `--audit-env` (`LD_PRELOAD` shim) | Supported (v0.4.0) |
+| Windows (x64) | `win-shim` (IAT hook DLL, no admin) | `--backend etw` (admin) | Supported (v0.4.0) |
+| macOS (arm64) | `macos-shim` (`__DATA,__interpose`, no root) | `--backend fs-usage` (root) | Supported (v0.4.0) |
 
 ## Note on macOS System Integrity Protection (SIP)
 
@@ -71,16 +111,6 @@ macOS SIP strips `DYLD_INSERT_LIBRARIES` from Apple system binaries under `/bin`
 
 Copy `.tattle.toml.example` to `.tattle.toml` in your project root (auto-discovered automatically) or pass `--policy .tattle.toml`.
 
-## Building & Testing
+## Contributing & License
 
-```bash
-cargo build --workspace
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-```
-
-GitHub Actions CI verifies live tracing integration tests on `ubuntu-latest`, `macos-latest`, and `windows-latest`.
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Licensed under MIT ([LICENSE](LICENSE)).
