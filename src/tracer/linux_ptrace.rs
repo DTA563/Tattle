@@ -30,13 +30,300 @@ const MAX_ARG_BYTES: usize = 1024;
 const MAX_ENV_SCAN: usize = 512;
 const MAX_ENV_BYTES: usize = 1024;
 const MAX_DNS_PACKET_BYTES: usize = 4096;
+const MAX_VARLINK_BYTES: usize = 16384;
 const DNS_PORT: u16 = 53;
 const ENV_PRELOAD_LIB_NAME: &str = "libtattle_linux_env_preload.so";
+const VARLINK_RESOLVE_MARKER: &str = "io.systemd.Resolve";
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod arch {
+    use nix::errno::Errno;
+    use nix::unistd::Pid;
+
+    #[derive(Clone, Copy)]
+    pub struct Regs {
+        inner: libc::user_regs_struct,
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    impl Regs {
+        pub fn get(pid: Pid) -> Result<Self, Errno> {
+            nix::sys::ptrace::getregs(pid).map(|inner| Self { inner })
+        }
+
+        pub fn syscall_nr(&self) -> i64 {
+            self.inner.orig_rax as i64
+        }
+
+        pub fn arg(&self, idx: usize) -> u64 {
+            match idx {
+                0 => self.inner.rdi,
+                1 => self.inner.rsi,
+                2 => self.inner.rdx,
+                3 => self.inner.r10,
+                4 => self.inner.r8,
+                5 => self.inner.r9,
+                _ => 0,
+            }
+        }
+
+        pub fn ret(&self) -> isize {
+            self.inner.rax as isize
+        }
+
+        pub fn cancel_syscall(&self, pid: Pid) {
+            let mut updated = self.inner;
+            updated.orig_rax = u64::MAX; // -1 skips syscall execution in the Linux kernel
+            let _ = nix::sys::ptrace::setregs(pid, updated);
+        }
+
+        pub fn set_errno(&self, pid: Pid, errno: libc::c_int) {
+            let mut updated = self.inner;
+            updated.rax = (-(errno as i64)) as u64;
+            let _ = nix::sys::ptrace::setregs(pid, updated);
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    impl Regs {
+        const NT_ARM_SYSTEM_CALL: libc::c_int = 0x404;
+
+        pub fn get(pid: Pid) -> Result<Self, Errno> {
+            let mut inner: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+            let mut iov = libc::iovec {
+                iov_base: (&mut inner as *mut libc::user_regs_struct).cast(),
+                iov_len: std::mem::size_of::<libc::user_regs_struct>(),
+            };
+            // SAFETY: ptrace fills `inner` with NT_PRSTATUS register state for the stopped tracee.
+            let rc = unsafe {
+                libc::ptrace(
+                    libc::PTRACE_GETREGSET,
+                    pid.as_raw(),
+                    libc::NT_PRSTATUS as *mut libc::c_void,
+                    (&mut iov as *mut libc::iovec).cast::<libc::c_void>(),
+                )
+            };
+            if rc != 0 {
+                return Err(Errno::last());
+            }
+            Ok(Self { inner })
+        }
+
+        pub fn syscall_nr(&self) -> i64 {
+            self.inner.regs[8] as i64
+        }
+
+        pub fn arg(&self, idx: usize) -> u64 {
+            if idx < 6 {
+                self.inner.regs[idx]
+            } else {
+                0
+            }
+        }
+
+        pub fn ret(&self) -> isize {
+            self.inner.regs[0] as isize
+        }
+
+        pub fn cancel_syscall(&self, pid: Pid) {
+            let mut nr: i32 = -1;
+            let mut iov = libc::iovec {
+                iov_base: (&mut nr as *mut i32).cast(),
+                iov_len: std::mem::size_of::<i32>(),
+            };
+            // SAFETY: NT_ARM_SYSTEM_CALL = -1 cancels the current syscall on arm64 Linux.
+            unsafe {
+                let _ = libc::ptrace(
+                    libc::PTRACE_SETREGSET,
+                    pid.as_raw(),
+                    Self::NT_ARM_SYSTEM_CALL as *mut libc::c_void,
+                    (&mut iov as *mut libc::iovec).cast::<libc::c_void>(),
+                );
+            }
+        }
+
+        pub fn set_errno(&self, pid: Pid, errno: libc::c_int) {
+            let mut updated = self.inner;
+            updated.regs[0] = (-(errno as i64)) as u64;
+            let mut iov = libc::iovec {
+                iov_base: (&mut updated as *mut libc::user_regs_struct).cast(),
+                iov_len: std::mem::size_of::<libc::user_regs_struct>(),
+            };
+            // SAFETY: writes updated general-purpose registers back to the stopped tracee.
+            unsafe {
+                let _ = libc::ptrace(
+                    libc::PTRACE_SETREGSET,
+                    pid.as_raw(),
+                    libc::NT_PRSTATUS as *mut libc::c_void,
+                    (&mut iov as *mut libc::iovec).cast::<libc::c_void>(),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod seccomp_bpf {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct SockFilter {
+        code: u16,
+        jt: u8,
+        jf: u8,
+        k: u32,
+    }
+
+    #[repr(C)]
+    pub struct SockFprog {
+        pub len: u16,
+        pub filter: *const SockFilter,
+    }
+
+    const BPF_LD_W_ABS: u16 = 0x20;
+    const BPF_JMP_JEQ_K: u16 = 0x15;
+    const BPF_RET_K: u16 = 0x06;
+
+    const SECCOMP_RET_TRACE: u32 = 0x7FF0_0000;
+    const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
+
+    #[cfg(target_arch = "x86_64")]
+    const EXPECTED_AUDIT_ARCH: u32 = 0xC000_003E;
+    #[cfg(target_arch = "aarch64")]
+    const EXPECTED_AUDIT_ARCH: u32 = 0xC000_00B7;
+
+    const fn traced_syscalls() -> &'static [u32] {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[
+                libc::SYS_open as u32,
+                libc::SYS_creat as u32,
+                libc::SYS_unlink as u32,
+                libc::SYS_openat as u32,
+                libc::SYS_openat2 as u32,
+                libc::SYS_unlinkat as u32,
+                libc::SYS_connect as u32,
+                libc::SYS_execve as u32,
+                libc::SYS_execveat as u32,
+                libc::SYS_clone as u32,
+                libc::SYS_clone3 as u32,
+                libc::SYS_sendto as u32,
+                libc::SYS_sendmsg as u32,
+                libc::SYS_sendmmsg as u32,
+                libc::SYS_recvfrom as u32,
+                libc::SYS_recvmsg as u32,
+                libc::SYS_recvmmsg as u32,
+                libc::SYS_close as u32,
+            ]
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[
+                libc::SYS_openat as u32,
+                libc::SYS_openat2 as u32,
+                libc::SYS_unlinkat as u32,
+                libc::SYS_connect as u32,
+                libc::SYS_execve as u32,
+                libc::SYS_execveat as u32,
+                libc::SYS_clone as u32,
+                libc::SYS_clone3 as u32,
+                libc::SYS_sendto as u32,
+                libc::SYS_sendmsg as u32,
+                libc::SYS_sendmmsg as u32,
+                libc::SYS_recvfrom as u32,
+                libc::SYS_recvmsg as u32,
+                libc::SYS_recvmmsg as u32,
+                libc::SYS_close as u32,
+            ]
+        }
+    }
+
+    /// Build a classic BPF filter that traces only syscalls Tattle inspects and
+    /// allows everything else directly inside the kernel without ptrace stops.
+    pub fn build_filter() -> Vec<SockFilter> {
+        let syscalls = traced_syscalls();
+        let mut prog = Vec::with_capacity(syscalls.len() + 5);
+
+        // Load seccomp_data.arch (offset 4). If it doesn't match, fall back to TRACE.
+        prog.push(SockFilter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: 4,
+        });
+        prog.push(SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: 1,
+            jf: 0,
+            k: EXPECTED_AUDIT_ARCH,
+        });
+        prog.push(SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_TRACE,
+        });
+
+        // Load seccomp_data.nr (offset 0).
+        prog.push(SockFilter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        });
+
+        // Jump to ALLOW on fallthrough or TRACE on match.
+        let total = syscalls.len();
+        for (i, &nr) in syscalls.iter().enumerate() {
+            let jump_to_trace = (total - i) as u8;
+            prog.push(SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt: jump_to_trace,
+                jf: 0,
+                k: nr,
+            });
+        }
+
+        prog.push(SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        });
+        prog.push(SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_TRACE,
+        });
+
+        prog
+    }
+
+    /// Install the pre-built seccomp filter in the child process after `fork()`.
+    /// Uses only async-signal-safe `prctl` calls and no heap allocation.
+    pub unsafe fn install(filter: &[SockFilter]) -> bool {
+        let fprog = SockFprog {
+            len: filter.len() as u16,
+            filter: filter.as_ptr(),
+        };
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return false;
+        }
+        libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::SECCOMP_MODE_FILTER,
+            (&fprog as *const SockFprog).cast::<libc::c_void>(),
+            0,
+            0,
+        ) == 0
+    }
+}
 
 struct DnsTracker {
     cache: DnsCache,
     resolvers: HashSet<IpAddr>,
     dns_fds: HashSet<(u32, i32)>,
+    varlink_fds: HashSet<(u32, i32)>,
     enabled: bool,
 }
 
@@ -54,6 +341,7 @@ impl DnsTracker {
                 HashSet::new()
             },
             dns_fds: HashSet::new(),
+            varlink_fds: HashSet::new(),
             enabled,
         }
     }
@@ -70,6 +358,22 @@ impl DnsTracker {
             return;
         }
         for (hostname, resolved_ips) in self.cache.ingest_packet(payload) {
+            record(TraceEvent::DnsLookup {
+                pid: tgid,
+                hostname,
+                resolved_ips,
+            });
+        }
+    }
+
+    fn ingest_varlink<F>(&mut self, tgid: u32, payload: &[u8], record: &mut F)
+    where
+        F: FnMut(TraceEvent),
+    {
+        if !self.enabled || payload.is_empty() {
+            return;
+        }
+        for (hostname, resolved_ips) in self.cache.ingest_varlink(payload) {
             record(TraceEvent::DnsLookup {
                 pid: tgid,
                 hostname,
@@ -146,15 +450,15 @@ impl Tracer for LinuxPtraceTracer {
         "ptrace"
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn run(&mut self, config: &TracerConfig) -> Result<TraceSummary, TracerError> {
-        run_x86_64(config)
+        run_traced(config)
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     fn run(&mut self, _config: &TracerConfig) -> Result<TraceSummary, TracerError> {
         Err(TracerError::UnsupportedPlatform(
-            "Linux ptrace tracer currently supports x86_64 only",
+            "Linux ptrace tracer supports x86_64 and aarch64",
         ))
     }
 }
@@ -222,12 +526,12 @@ impl Drop for EnvPipeReader {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn find_preload_so() -> Option<PathBuf> {
     crate::tracer::locate_companion_lib("TATTLE_LINUX_ENV_PRELOAD", ENV_PRELOAD_LIB_NAME)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn build_child_envp(
     scrub_policy: Option<&Policy>,
     preload_so: Option<&Path>,
@@ -236,61 +540,57 @@ fn build_child_envp(
     let mut c_env = Vec::new();
     let mut existing_preload: Option<Vec<u8>> = None;
 
-    for (k, v) in std::env::vars_os() {
-        let key_bytes = k.as_bytes();
-        let val_bytes = v.as_bytes();
+    for (key_os, val_os) in std::env::vars_os() {
+        let key_lossy = key_os.to_string_lossy();
+        if key_lossy == "LD_PRELOAD" {
+            if preload_so.is_some() {
+                existing_preload = Some(val_os.as_bytes().to_vec());
+                continue;
+            }
+        } else if key_lossy == "TATTLE_ENV_PIPE_FD" && pipe_write_fd.is_some() {
+            continue;
+        }
 
         if let Some(policy) = scrub_policy {
-            let key_str = k.to_string_lossy();
-            if policy.is_sensitive_env_key(&key_str) {
+            if policy.is_sensitive_env_key(&key_lossy) {
                 continue;
             }
         }
 
-        if preload_so.is_some() {
-            if key_bytes == b"TATTLE_ENV_PIPE_FD" {
-                continue;
-            }
-            if key_bytes == b"LD_PRELOAD" {
-                if !val_bytes.is_empty() {
-                    existing_preload = Some(val_bytes.to_vec());
-                }
-                continue;
-            }
-        }
-
-        let mut entry = Vec::with_capacity(key_bytes.len() + 1 + val_bytes.len());
-        entry.extend_from_slice(key_bytes);
+        let mut entry = Vec::with_capacity(key_os.len() + 1 + val_os.len());
+        entry.extend_from_slice(key_os.as_bytes());
         entry.push(b'=');
-        entry.extend_from_slice(val_bytes);
-        if let Ok(cs) = CString::new(entry) {
-            c_env.push(cs);
+        entry.extend_from_slice(val_os.as_bytes());
+        if let Ok(cstr) = CString::new(entry) {
+            c_env.push(cstr);
         }
     }
 
-    if let (Some(so_path), Some(write_fd)) = (preload_so, pipe_write_fd) {
-        let mut preload_val = so_path.as_os_str().as_bytes().to_vec();
+    if let Some(so_path) = preload_so {
+        let mut entry = b"LD_PRELOAD=".to_vec();
+        entry.extend_from_slice(so_path.as_os_str().as_bytes());
         if let Some(prev) = existing_preload {
-            preload_val.push(b':');
-            preload_val.extend_from_slice(&prev);
+            if !prev.is_empty() {
+                entry.push(b':');
+                entry.extend_from_slice(&prev);
+            }
         }
-        let mut preload_entry = Vec::with_capacity(b"LD_PRELOAD=".len() + preload_val.len());
-        preload_entry.extend_from_slice(b"LD_PRELOAD=");
-        preload_entry.extend_from_slice(&preload_val);
-        if let Ok(cs) = CString::new(preload_entry) {
-            c_env.push(cs);
+        if let Ok(cstr) = CString::new(entry) {
+            c_env.push(cstr);
         }
+    }
 
-        if let Ok(cs) = CString::new(format!("TATTLE_ENV_PIPE_FD={write_fd}")) {
-            c_env.push(cs);
+    if let Some(fd) = pipe_write_fd {
+        if let Ok(cstr) = CString::new(format!("TATTLE_ENV_PIPE_FD={fd}")) {
+            c_env.push(cstr);
         }
     }
 
     c_env
 }
 
-#[cfg(target_arch = "x86_64")]
-fn run_x86_64(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn run_traced(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
     if config.command.is_empty() {
         return Err(TracerError::EmptyCommand);
     }
@@ -344,6 +644,13 @@ fn run_x86_64(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
     let mut envp_ptrs: Vec<*const libc::c_char> = c_env.iter().map(|s| s.as_ptr()).collect();
     envp_ptrs.push(ptr::null());
 
+    let want_seccomp = std::env::var("TATTLE_NO_SECCOMP").as_deref() != Ok("1");
+    let bpf_filter = want_seccomp.then(seccomp_bpf::build_filter);
+
+    let mut seccomp_status_fds = [-1 as libc::c_int; 2];
+    let has_status_pipe = bpf_filter.is_some()
+        && unsafe { libc::pipe2(seccomp_status_fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0;
+
     // Pre-allocate all CStrings and pointer arrays before fork() for async-signal safety.
     let prog = CString::new(config.command[0].as_str())
         .map_err(|e| TracerError::SpawnFailed(format!("invalid executable name: {e}")))?;
@@ -372,6 +679,12 @@ fn run_x86_64(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
                 let _ = libc::close(env_pipe_write_fd);
             }
         }
+        if has_status_pipe {
+            unsafe {
+                let _ = libc::close(seccomp_status_fds[0]);
+                let _ = libc::close(seccomp_status_fds[1]);
+            }
+        }
         return Err(TracerError::SpawnFailed(format!("fork failed: {err}")));
     }
 
@@ -383,6 +696,9 @@ fn run_x86_64(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
             if child_read_fd >= 0 {
                 let _ = libc::close(child_read_fd);
             }
+            if has_status_pipe {
+                let _ = libc::close(seccomp_status_fds[0]);
+            }
             let _ = libc::chdir(cwd_cstr.as_ptr());
             if libc::ptrace(
                 libc::PTRACE_TRACEME,
@@ -393,6 +709,22 @@ fn run_x86_64(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
             {
                 libc::_exit(126);
             }
+
+            let mut seccomp_ok: u8 = 0;
+            if let Some(ref filter) = bpf_filter {
+                if seccomp_bpf::install(filter) {
+                    seccomp_ok = 1;
+                }
+            }
+            if has_status_pipe {
+                let _ = libc::write(
+                    seccomp_status_fds[1],
+                    (&seccomp_ok as *const u8).cast::<libc::c_void>(),
+                    1,
+                );
+                let _ = libc::close(seccomp_status_fds[1]);
+            }
+
             libc::raise(libc::SIGSTOP);
             if use_custom_env {
                 environ = envp_ptrs.as_ptr() as *mut *mut libc::c_char;
@@ -409,16 +741,38 @@ fn run_x86_64(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
         }
     }
 
+    let mut seccomp_mode = false;
+    if has_status_pipe {
+        unsafe {
+            let _ = libc::close(seccomp_status_fds[1]);
+        }
+        let mut byte: u8 = 0;
+        let n = unsafe {
+            libc::read(
+                seccomp_status_fds[0],
+                (&mut byte as *mut u8).cast::<libc::c_void>(),
+                1,
+            )
+        };
+        unsafe {
+            let _ = libc::close(seccomp_status_fds[0]);
+        }
+        seccomp_mode = n == 1 && byte == 1;
+    }
+
     let root_pid = Pid::from_raw(child_pid);
     let root_pid_u32 = child_pid as u32;
     let start_time = Instant::now();
 
-    let ptrace_opts = Options::PTRACE_O_TRACESYSGOOD
+    let mut ptrace_opts = Options::PTRACE_O_TRACESYSGOOD
         | Options::PTRACE_O_TRACEFORK
         | Options::PTRACE_O_TRACEVFORK
         | Options::PTRACE_O_TRACECLONE
         | Options::PTRACE_O_TRACEEXEC
         | Options::PTRACE_O_EXITKILL;
+    if seccomp_mode {
+        ptrace_opts |= Options::PTRACE_O_TRACESECCOMP;
+    }
 
     // Wait for the child's initial SIGSTOP before setting options.
     match waitpid(Some(root_pid), None) {
@@ -490,7 +844,12 @@ fn run_x86_64(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
         next_seq += 1;
     };
 
-    if let Err(err) = ptrace::syscall(root_pid, None) {
+    let init_resume = if seccomp_mode {
+        ptrace::cont(root_pid, None)
+    } else {
+        ptrace::syscall(root_pid, None)
+    };
+    if let Err(err) = init_resume {
         return Err(TracerError::TracingFailed(format!(
             "failed to resume root process: {err}"
         )));
@@ -511,52 +870,104 @@ fn run_x86_64(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
 
         match status {
             WaitStatus::PtraceSyscall(pid) => {
-                let state = threads.entry(pid).or_insert(ThreadState {
-                    tgid: pid.as_raw() as u32,
-                    in_syscall: false,
-                    pending: None,
-                });
+                let in_syscall_after = {
+                    let state = threads.entry(pid).or_insert(ThreadState {
+                        tgid: pid.as_raw() as u32,
+                        in_syscall: false,
+                        pending: None,
+                    });
 
-                match ptrace::getregs(pid) {
-                    Ok(regs) => {
-                        if !state.in_syscall {
-                            state.in_syscall = true;
-                            let is_thread_clone = handle_syscall_enter(
-                                pid,
-                                state,
-                                &regs,
-                                &config.cwd,
-                                config.capture_env,
-                                config.decision_hook.as_ref(),
-                                &mut dns_tracker,
-                                &mut record,
-                            );
-                            if let Some(is_thread) = is_thread_clone {
-                                pending_clone_parent_is_thread.insert(pid, is_thread);
+                    match arch::Regs::get(pid) {
+                        Ok(regs) => {
+                            if seccomp_mode {
+                                // In seccomp mode, PtraceSyscall is always the syscall-EXIT stop.
+                                state.in_syscall = false;
+                                handle_syscall_exit(
+                                    pid,
+                                    state,
+                                    &regs,
+                                    &mut processes,
+                                    &mut dns_tracker,
+                                    &mut record,
+                                );
+                                pending_clone_parent_is_thread.remove(&pid);
+                            } else if !state.in_syscall {
+                                state.in_syscall = true;
+                                let is_thread_clone = handle_syscall_enter(
+                                    pid,
+                                    state,
+                                    &regs,
+                                    &config.cwd,
+                                    config.capture_env,
+                                    config.decision_hook.as_ref(),
+                                    &mut dns_tracker,
+                                    &mut record,
+                                );
+                                if let Some(is_thread) = is_thread_clone {
+                                    pending_clone_parent_is_thread.insert(pid, is_thread);
+                                }
+                            } else {
+                                state.in_syscall = false;
+                                handle_syscall_exit(
+                                    pid,
+                                    state,
+                                    &regs,
+                                    &mut processes,
+                                    &mut dns_tracker,
+                                    &mut record,
+                                );
+                                pending_clone_parent_is_thread.remove(&pid);
                             }
-                        } else {
-                            state.in_syscall = false;
-                            handle_syscall_exit(
-                                pid,
-                                state,
-                                &regs,
-                                &mut processes,
-                                &mut dns_tracker,
-                                &mut record,
-                            );
-                            pending_clone_parent_is_thread.remove(&pid);
                         }
+                        Err(Errno::ESRCH) => {
+                            threads.remove(&pid);
+                            continue;
+                        }
+                        Err(_) => {}
                     }
-                    Err(Errno::ESRCH) => {
-                        threads.remove(&pid);
-                        continue;
-                    }
-                    Err(_) => {}
-                }
+                    state.in_syscall
+                };
 
-                resume_syscall(pid, None, &mut threads);
+                resume_tracee(pid, None, in_syscall_after, seccomp_mode, &mut threads);
             }
             WaitStatus::PtraceEvent(pid, _sig, event) => {
+                if event == Event::PTRACE_EVENT_SECCOMP as i32 {
+                    let need_exit = {
+                        let state = threads.entry(pid).or_insert(ThreadState {
+                            tgid: pid.as_raw() as u32,
+                            in_syscall: false,
+                            pending: None,
+                        });
+                        match arch::Regs::get(pid) {
+                            Ok(regs) => {
+                                let is_thread_clone = handle_syscall_enter(
+                                    pid,
+                                    state,
+                                    &regs,
+                                    &config.cwd,
+                                    config.capture_env,
+                                    config.decision_hook.as_ref(),
+                                    &mut dns_tracker,
+                                    &mut record,
+                                );
+                                if let Some(is_thread) = is_thread_clone {
+                                    pending_clone_parent_is_thread.insert(pid, is_thread);
+                                }
+                                let wants_exit = state.pending.is_some();
+                                state.in_syscall = wants_exit;
+                                wants_exit
+                            }
+                            Err(Errno::ESRCH) => {
+                                threads.remove(&pid);
+                                continue;
+                            }
+                            Err(_) => false,
+                        }
+                    };
+                    resume_tracee(pid, None, need_exit, seccomp_mode, &mut threads);
+                    continue;
+                }
+
                 let is_spawn_event = event == Event::PTRACE_EVENT_FORK as i32
                     || event == Event::PTRACE_EVENT_VFORK as i32
                     || event == Event::PTRACE_EVENT_CLONE as i32;
@@ -569,10 +980,7 @@ fn run_x86_64(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
                     if let Ok(new_tid_raw) = ptrace::getevent(pid) {
                         let new_pid = Pid::from_raw(new_tid_raw as i32);
                         let is_thread = event == Event::PTRACE_EVENT_CLONE as i32
-                            && pending_clone_parent_is_thread
-                                .get(&pid)
-                                .copied()
-                                .unwrap_or(false);
+                            && pending_clone_parent_is_thread.remove(&pid).unwrap_or(false);
                         let child_tgid = if is_thread {
                             parent_tgid
                         } else {
@@ -610,12 +1018,14 @@ fn run_x86_64(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
                     }
                 }
                 // Do NOT flip in_syscall on PTRACE_EVENT_EXEC or fork/clone events.
-                resume_syscall(pid, None, &mut threads);
+                let in_sc = threads.get(&pid).is_some_and(|t| t.in_syscall);
+                resume_tracee(pid, None, in_sc, seccomp_mode, &mut threads);
             }
             WaitStatus::Stopped(pid, sig) => {
                 // Handle out-of-order initial SIGSTOP for newly cloned/forked children.
                 let unseen = !threads.contains_key(&pid);
                 let is_initial = expected_initial_stop.remove(&pid) || unseen;
+                let in_sc = threads.get(&pid).is_some_and(|t| t.in_syscall);
                 if is_initial && sig == Signal::SIGSTOP {
                     if unseen {
                         saw_early_initial_stop.insert(pid);
@@ -626,13 +1036,13 @@ fn run_x86_64(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
                         pending: None,
                     });
                     let _ = ptrace::setoptions(pid, ptrace_opts);
-                    resume_syscall(pid, None, &mut threads);
+                    resume_tracee(pid, None, false, seccomp_mode, &mut threads);
                 } else if sig == Signal::SIGTRAP {
-                    resume_syscall(pid, None, &mut threads);
+                    resume_tracee(pid, None, in_sc, seccomp_mode, &mut threads);
                 } else {
                     // Forward all other signals (SIGCHLD, SIGPIPE, SIGALRM, SIGINT, etc.)
                     // so multi-process trees and shells never deadlock.
-                    resume_syscall(pid, Some(sig), &mut threads);
+                    resume_tracee(pid, Some(sig), in_sc, seccomp_mode, &mut threads);
                 }
             }
             WaitStatus::Exited(pid, code) => {
@@ -664,7 +1074,8 @@ fn run_x86_64(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
                 }
             }
             WaitStatus::Continued(pid) => {
-                resume_syscall(pid, None, &mut threads);
+                let in_sc = threads.get(&pid).is_some_and(|t| t.in_syscall);
+                resume_tracee(pid, None, in_sc, seccomp_mode, &mut threads);
             }
             WaitStatus::StillAlive => {}
         }
@@ -703,36 +1114,41 @@ fn run_x86_64(config: &TracerConfig) -> Result<TraceSummary, TracerError> {
     })
 }
 
-#[cfg(target_arch = "x86_64")]
-fn resume_syscall(pid: Pid, sig: Option<Signal>, threads: &mut HashMap<Pid, ThreadState>) {
-    match ptrace::syscall(pid, sig) {
-        Ok(()) => {}
-        Err(Errno::ESRCH) => {
-            threads.remove(&pid);
-        }
-        Err(_) => {}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn resume_tracee(
+    pid: Pid,
+    sig: Option<Signal>,
+    in_syscall: bool,
+    seccomp_mode: bool,
+    threads: &mut HashMap<Pid, ThreadState>,
+) {
+    let res = if seccomp_mode && !in_syscall {
+        ptrace::cont(pid, sig)
+    } else {
+        ptrace::syscall(pid, sig)
+    };
+    if let Err(Errno::ESRCH) = res {
+        threads.remove(&pid);
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn deny_syscall(
     pid: Pid,
-    regs: &libc::user_regs_struct,
+    regs: &arch::Regs,
     errno: libc::c_int,
     event: TraceEvent,
 ) -> PendingSyscall {
-    let mut new_regs = *regs;
-    new_regs.orig_rax = u64::MAX; // -1i64 as u64 skips syscall execution in the Linux kernel
-    let _ = ptrace::setregs(pid, new_regs);
+    regs.cancel_syscall(pid);
     PendingSyscall::Denied { errno, event }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[allow(clippy::too_many_arguments)]
 fn prepare_open_pending(
     pid: Pid,
     tgid: u32,
-    regs: &libc::user_regs_struct,
+    regs: &arch::Regs,
     path: PathBuf,
     is_read: bool,
     is_write: bool,
@@ -789,12 +1205,12 @@ fn prepare_open_pending(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[allow(clippy::too_many_arguments)]
 fn handle_syscall_enter<F>(
     pid: Pid,
     state: &mut ThreadState,
-    regs: &libc::user_regs_struct,
+    regs: &arch::Regs,
     fallback_cwd: &Path,
     capture_env: bool,
     decision_hook: Option<&DecisionHook>,
@@ -804,16 +1220,16 @@ fn handle_syscall_enter<F>(
 where
     F: FnMut(TraceEvent),
 {
-    let nr = regs.orig_rax as i64;
+    let nr = regs.syscall_nr();
     state.pending = None;
 
     match nr {
         libc::SYS_clone => {
-            let flags = regs.rdi as libc::c_int;
+            let flags = regs.arg(0) as libc::c_int;
             return Some((flags & libc::CLONE_THREAD) != 0);
         }
         libc::SYS_clone3 => {
-            let args_ptr = regs.rdi as usize;
+            let args_ptr = regs.arg(0) as usize;
             if args_ptr != 0 {
                 if let Some(bytes) = read_tracee_bytes(pid, args_ptr, 8) {
                     let flags = u64::from_ne_bytes(bytes.try_into().unwrap_or([0; 8]));
@@ -822,9 +1238,10 @@ where
             }
             return Some(false);
         }
+        #[cfg(target_arch = "x86_64")]
         libc::SYS_open => {
-            if let Some(raw_path) = read_tracee_cstring(pid, regs.rdi as usize, MAX_PATH_BYTES) {
-                let flags = regs.rsi as libc::c_int;
+            if let Some(raw_path) = read_tracee_cstring(pid, regs.arg(0) as usize, MAX_PATH_BYTES) {
+                let flags = regs.arg(1) as libc::c_int;
                 let path = resolve_tracee_path(pid, libc::AT_FDCWD, &raw_path, fallback_cwd);
                 let (is_read, is_write, created) = classify_open_flags(flags);
                 state.pending = Some(prepare_open_pending(
@@ -840,9 +1257,9 @@ where
             }
         }
         libc::SYS_openat => {
-            if let Some(raw_path) = read_tracee_cstring(pid, regs.rsi as usize, MAX_PATH_BYTES) {
-                let dirfd = regs.rdi as i32;
-                let flags = regs.rdx as libc::c_int;
+            if let Some(raw_path) = read_tracee_cstring(pid, regs.arg(1) as usize, MAX_PATH_BYTES) {
+                let dirfd = regs.arg(0) as i32;
+                let flags = regs.arg(2) as libc::c_int;
                 let path = resolve_tracee_path(pid, dirfd, &raw_path, fallback_cwd);
                 let (is_read, is_write, created) = classify_open_flags(flags);
                 state.pending = Some(prepare_open_pending(
@@ -858,9 +1275,9 @@ where
             }
         }
         libc::SYS_openat2 => {
-            if let Some(raw_path) = read_tracee_cstring(pid, regs.rsi as usize, MAX_PATH_BYTES) {
-                let dirfd = regs.rdi as i32;
-                let how_ptr = regs.rdx as usize;
+            if let Some(raw_path) = read_tracee_cstring(pid, regs.arg(1) as usize, MAX_PATH_BYTES) {
+                let dirfd = regs.arg(0) as i32;
+                let how_ptr = regs.arg(2) as usize;
                 let flags = read_tracee_bytes(pid, how_ptr, 8)
                     .and_then(|b| b.try_into().ok())
                     .map(|arr| u64::from_ne_bytes(arr) as libc::c_int)
@@ -879,8 +1296,9 @@ where
                 ));
             }
         }
+        #[cfg(target_arch = "x86_64")]
         libc::SYS_creat => {
-            if let Some(raw_path) = read_tracee_cstring(pid, regs.rdi as usize, MAX_PATH_BYTES) {
+            if let Some(raw_path) = read_tracee_cstring(pid, regs.arg(0) as usize, MAX_PATH_BYTES) {
                 let path = resolve_tracee_path(pid, libc::AT_FDCWD, &raw_path, fallback_cwd);
                 state.pending = Some(prepare_open_pending(
                     pid,
@@ -894,8 +1312,9 @@ where
                 ));
             }
         }
+        #[cfg(target_arch = "x86_64")]
         libc::SYS_unlink => {
-            if let Some(raw_path) = read_tracee_cstring(pid, regs.rdi as usize, MAX_PATH_BYTES) {
+            if let Some(raw_path) = read_tracee_cstring(pid, regs.arg(0) as usize, MAX_PATH_BYTES) {
                 let path = resolve_tracee_path(pid, libc::AT_FDCWD, &raw_path, fallback_cwd);
                 let denied = decision_hook.is_some_and(|hook| {
                     hook(&TraceEvent::FileDelete {
@@ -921,8 +1340,8 @@ where
             }
         }
         libc::SYS_unlinkat => {
-            if let Some(raw_path) = read_tracee_cstring(pid, regs.rsi as usize, MAX_PATH_BYTES) {
-                let dirfd = regs.rdi as i32;
+            if let Some(raw_path) = read_tracee_cstring(pid, regs.arg(1) as usize, MAX_PATH_BYTES) {
+                let dirfd = regs.arg(0) as i32;
                 let path = resolve_tracee_path(pid, dirfd, &raw_path, fallback_cwd);
                 let denied = decision_hook.is_some_and(|hook| {
                     hook(&TraceEvent::FileDelete {
@@ -948,9 +1367,16 @@ where
             }
         }
         libc::SYS_connect => {
-            let fd = regs.rdi as i32;
-            let addr_ptr = regs.rsi as usize;
-            let addr_len = (regs.rdx as usize).min(128);
+            let fd = regs.arg(0) as i32;
+            let addr_ptr = regs.arg(1) as usize;
+            let addr_len = (regs.arg(2) as usize).min(128);
+            if dns.enabled {
+                if let Some(sun_path) = read_sockaddr_unix_path(pid, addr_ptr, addr_len) {
+                    if sun_path.contains(VARLINK_RESOLVE_MARKER) {
+                        dns.varlink_fds.insert((state.tgid, fd));
+                    }
+                }
+            }
             if let Some((ip, port)) = read_sockaddr_ip_port(pid, addr_ptr, addr_len) {
                 if port == DNS_PORT && dns.enabled {
                     dns.dns_fds.insert((state.tgid, fd));
@@ -978,9 +1404,9 @@ where
         }
         libc::SYS_sendto => {
             if dns.enabled {
-                let fd = regs.rdi as i32;
-                let dest_ptr = regs.r8 as usize;
-                let dest_len = (regs.r9 as usize).min(128);
+                let fd = regs.arg(0) as i32;
+                let dest_ptr = regs.arg(4) as usize;
+                let dest_len = (regs.arg(5) as usize).min(128);
                 if let Some((_ip, DNS_PORT)) = read_sockaddr_ip_port(pid, dest_ptr, dest_len) {
                     dns.dns_fds.insert((state.tgid, fd));
                 }
@@ -988,8 +1414,8 @@ where
         }
         libc::SYS_sendmsg => {
             if dns.enabled {
-                let fd = regs.rdi as i32;
-                let msghdr_ptr = regs.rsi as usize;
+                let fd = regs.arg(0) as i32;
+                let msghdr_ptr = regs.arg(1) as usize;
                 if msghdr_targets_dns_port(pid, msghdr_ptr) {
                     dns.dns_fds.insert((state.tgid, fd));
                 }
@@ -997,9 +1423,9 @@ where
         }
         libc::SYS_sendmmsg => {
             if dns.enabled {
-                let fd = regs.rdi as i32;
-                let mmsghdr_ptr = regs.rsi as usize;
-                let vlen = (regs.rdx as usize).min(8);
+                let fd = regs.arg(0) as i32;
+                let mmsghdr_ptr = regs.arg(1) as usize;
+                let vlen = (regs.arg(2) as usize).min(8);
                 let stride = std::mem::size_of::<libc::mmsghdr>();
                 for i in 0..vlen {
                     if msghdr_targets_dns_port(pid, mmsghdr_ptr + i * stride) {
@@ -1011,21 +1437,24 @@ where
         }
         libc::SYS_recvfrom => {
             if dns.enabled {
+                let fd = regs.arg(0) as i32;
                 state.pending = Some(PendingSyscall::RecvBuf {
-                    fd: regs.rdi as i32,
-                    buf_ptr: regs.rsi as usize,
-                    src_addr_ptr: regs.r8 as usize,
-                    src_addrlen_ptr: regs.r9 as usize,
+                    fd,
+                    buf_ptr: regs.arg(1) as usize,
+                    src_addr_ptr: regs.arg(4) as usize,
+                    src_addrlen_ptr: regs.arg(5) as usize,
                 });
             }
         }
         libc::SYS_read => {
             if dns.enabled {
-                let fd = regs.rdi as i32;
-                if dns.dns_fds.contains(&(state.tgid, fd)) {
+                let fd = regs.arg(0) as i32;
+                if dns.dns_fds.contains(&(state.tgid, fd))
+                    || dns.varlink_fds.contains(&(state.tgid, fd))
+                {
                     state.pending = Some(PendingSyscall::RecvBuf {
                         fd,
-                        buf_ptr: regs.rsi as usize,
+                        buf_ptr: regs.arg(1) as usize,
                         src_addr_ptr: 0,
                         src_addrlen_ptr: 0,
                     });
@@ -1035,33 +1464,36 @@ where
         libc::SYS_recvmsg => {
             if dns.enabled {
                 state.pending = Some(PendingSyscall::RecvMsg {
-                    fd: regs.rdi as i32,
-                    msghdr_ptr: regs.rsi as usize,
+                    fd: regs.arg(0) as i32,
+                    msghdr_ptr: regs.arg(1) as usize,
                 });
             }
         }
         libc::SYS_recvmmsg => {
             if dns.enabled {
                 state.pending = Some(PendingSyscall::RecvMmsg {
-                    fd: regs.rdi as i32,
-                    mmsghdr_ptr: regs.rsi as usize,
+                    fd: regs.arg(0) as i32,
+                    mmsghdr_ptr: regs.arg(1) as usize,
                 });
             }
         }
         libc::SYS_close => {
             if dns.enabled {
-                let fd = regs.rdi as i32;
-                if dns.dns_fds.contains(&(state.tgid, fd)) {
+                let fd = regs.arg(0) as i32;
+                if dns.dns_fds.contains(&(state.tgid, fd))
+                    || dns.varlink_fds.contains(&(state.tgid, fd))
+                {
                     state.pending = Some(PendingSyscall::Close { fd });
                 }
             }
         }
         libc::SYS_execve => {
-            if let Some(raw_path) = read_tracee_cstring(pid, regs.rdi as usize, MAX_PATH_BYTES) {
+            if let Some(raw_path) = read_tracee_cstring(pid, regs.arg(0) as usize, MAX_PATH_BYTES) {
                 let executable = resolve_tracee_path(pid, libc::AT_FDCWD, &raw_path, fallback_cwd);
-                let argv = read_string_array(pid, regs.rsi as usize, MAX_ARGV_COUNT, MAX_ARG_BYTES);
+                let argv =
+                    read_string_array(pid, regs.arg(1) as usize, MAX_ARGV_COUNT, MAX_ARG_BYTES);
                 let (context_label, env_keys) =
-                    inspect_exec_env(pid, regs.rdx as usize, capture_env);
+                    inspect_exec_env(pid, regs.arg(2) as usize, capture_env);
                 state.pending = Some(PendingSyscall::Exec {
                     executable,
                     argv,
@@ -1071,12 +1503,13 @@ where
             }
         }
         libc::SYS_execveat => {
-            if let Some(raw_path) = read_tracee_cstring(pid, regs.rsi as usize, MAX_PATH_BYTES) {
-                let dirfd = regs.rdi as i32;
+            if let Some(raw_path) = read_tracee_cstring(pid, regs.arg(1) as usize, MAX_PATH_BYTES) {
+                let dirfd = regs.arg(0) as i32;
                 let executable = resolve_tracee_path(pid, dirfd, &raw_path, fallback_cwd);
-                let argv = read_string_array(pid, regs.rdx as usize, MAX_ARGV_COUNT, MAX_ARG_BYTES);
+                let argv =
+                    read_string_array(pid, regs.arg(2) as usize, MAX_ARGV_COUNT, MAX_ARG_BYTES);
                 let (context_label, env_keys) =
-                    inspect_exec_env(pid, regs.r10 as usize, capture_env);
+                    inspect_exec_env(pid, regs.arg(3) as usize, capture_env);
                 state.pending = Some(PendingSyscall::Exec {
                     executable,
                     argv,
@@ -1091,11 +1524,11 @@ where
     None
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn handle_syscall_exit<F>(
     pid: Pid,
     state: &mut ThreadState,
-    regs: &libc::user_regs_struct,
+    regs: &arch::Regs,
     processes: &mut BTreeMap<u32, ProcessInfo>,
     dns: &mut DnsTracker,
     record: &mut F,
@@ -1105,7 +1538,7 @@ fn handle_syscall_exit<F>(
     let Some(pending) = state.pending.take() else {
         return;
     };
-    let ret = regs.rax as isize;
+    let ret = regs.ret();
 
     match pending {
         PendingSyscall::Open {
@@ -1178,15 +1611,14 @@ fn handle_syscall_exit<F>(
             }
         }
         PendingSyscall::Denied { errno, event } => {
-            let mut new_regs = *regs;
-            new_regs.rax = (-(errno as i64)) as u64;
-            let _ = ptrace::setregs(pid, new_regs);
+            regs.set_errno(pid, errno);
             record(event);
         }
         PendingSyscall::Connect => {}
         PendingSyscall::Close { fd } => {
             if ret == 0 {
                 dns.dns_fds.remove(&(state.tgid, fd));
+                dns.varlink_fds.remove(&(state.tgid, fd));
             }
         }
         PendingSyscall::RecvBuf {
@@ -1195,28 +1627,48 @@ fn handle_syscall_exit<F>(
             src_addr_ptr,
             src_addrlen_ptr,
         } => {
-            if ret > 12 {
-                let from_dns_fd = dns.dns_fds.contains(&(state.tgid, fd));
-                let from_port_53 = src_addr_ptr != 0
-                    && src_addrlen_ptr != 0
-                    && read_socklen_addr(pid, src_addr_ptr, src_addrlen_ptr)
-                        .map(|(_, port)| port == DNS_PORT)
-                        .unwrap_or(false);
-                if from_dns_fd || from_port_53 {
-                    let read_len = (ret as usize).min(MAX_DNS_PACKET_BYTES);
+            if ret > 0 {
+                if dns.varlink_fds.contains(&(state.tgid, fd)) {
+                    let read_len = (ret as usize).min(MAX_VARLINK_BYTES);
                     if let Some(payload) = read_tracee_bytes(pid, buf_ptr, read_len) {
-                        dns.ingest(state.tgid, &payload, record);
+                        dns.ingest_varlink(state.tgid, &payload, record);
+                    }
+                } else if ret > 12 {
+                    let from_dns_fd = dns.dns_fds.contains(&(state.tgid, fd));
+                    let from_port_53 = src_addr_ptr != 0
+                        && src_addrlen_ptr != 0
+                        && read_socklen_addr(pid, src_addr_ptr, src_addrlen_ptr)
+                            .map(|(_, port)| port == DNS_PORT)
+                            .unwrap_or(false);
+                    if from_dns_fd || from_port_53 {
+                        let read_len = (ret as usize).min(MAX_DNS_PACKET_BYTES);
+                        if let Some(payload) = read_tracee_bytes(pid, buf_ptr, read_len) {
+                            dns.ingest(state.tgid, &payload, record);
+                        }
                     }
                 }
             }
         }
         PendingSyscall::RecvMsg { fd, msghdr_ptr } => {
-            if ret > 12 {
-                let is_dns = dns.dns_fds.contains(&(state.tgid, fd))
-                    || msghdr_targets_dns_port(pid, msghdr_ptr);
-                if is_dns {
-                    if let Some(payload) = read_msghdr_first_iov(pid, msghdr_ptr, ret as usize) {
-                        dns.ingest(state.tgid, &payload, record);
+            if ret > 0 {
+                if dns.varlink_fds.contains(&(state.tgid, fd)) {
+                    if let Some(payload) =
+                        read_msghdr_first_iov(pid, msghdr_ptr, ret as usize, MAX_VARLINK_BYTES)
+                    {
+                        dns.ingest_varlink(state.tgid, &payload, record);
+                    }
+                } else if ret > 12 {
+                    let is_dns = dns.dns_fds.contains(&(state.tgid, fd))
+                        || msghdr_targets_dns_port(pid, msghdr_ptr);
+                    if is_dns {
+                        if let Some(payload) = read_msghdr_first_iov(
+                            pid,
+                            msghdr_ptr,
+                            ret as usize,
+                            MAX_DNS_PACKET_BYTES,
+                        ) {
+                            dns.ingest(state.tgid, &payload, record);
+                        }
                     }
                 }
             }
@@ -1230,7 +1682,9 @@ fn handle_syscall_exit<F>(
                     let entry_ptr = mmsghdr_ptr + i * stride;
                     if let Some(msg_len) = read_mmsghdr_len(pid, entry_ptr) {
                         if msg_len > 12 && (known_dns || msghdr_targets_dns_port(pid, entry_ptr)) {
-                            if let Some(payload) = read_msghdr_first_iov(pid, entry_ptr, msg_len) {
+                            if let Some(payload) =
+                                read_msghdr_first_iov(pid, entry_ptr, msg_len, MAX_DNS_PACKET_BYTES)
+                            {
                                 dns.ingest(state.tgid, &payload, record);
                             }
                         }
@@ -1241,14 +1695,14 @@ fn handle_syscall_exit<F>(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn read_socklen_addr(pid: Pid, addr_ptr: usize, addrlen_ptr: usize) -> Option<(IpAddr, u16)> {
     let len_bytes = read_tracee_bytes(pid, addrlen_ptr, std::mem::size_of::<u32>())?;
     let len = u32::from_ne_bytes(len_bytes.try_into().ok()?) as usize;
     read_sockaddr_ip_port(pid, addr_ptr, len.min(128))
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn read_msghdr(pid: Pid, msghdr_ptr: usize) -> Option<libc::msghdr> {
     if msghdr_ptr == 0 {
         return None;
@@ -1263,7 +1717,7 @@ fn read_msghdr(pid: Pid, msghdr_ptr: usize) -> Option<libc::msghdr> {
     Some(hdr)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn msghdr_targets_dns_port(pid: Pid, msghdr_ptr: usize) -> bool {
     let Some(hdr) = read_msghdr(pid, msghdr_ptr) else {
         return false;
@@ -1276,8 +1730,13 @@ fn msghdr_targets_dns_port(pid: Pid, msghdr_ptr: usize) -> bool {
     )
 }
 
-#[cfg(target_arch = "x86_64")]
-fn read_msghdr_first_iov(pid: Pid, msghdr_ptr: usize, max_bytes: usize) -> Option<Vec<u8>> {
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn read_msghdr_first_iov(
+    pid: Pid,
+    msghdr_ptr: usize,
+    max_bytes: usize,
+    cap: usize,
+) -> Option<Vec<u8>> {
     let hdr = read_msghdr(pid, msghdr_ptr)?;
     if hdr.msg_iov.is_null() || hdr.msg_iovlen == 0 {
         return None;
@@ -1289,11 +1748,11 @@ fn read_msghdr_first_iov(pid: Pid, msghdr_ptr: usize, max_bytes: usize) -> Optio
     }
     // SAFETY: libc::iovec is a plain C struct; read_unaligned avoids alignment issues.
     let iov = unsafe { ptr::read_unaligned(iov_bytes.as_ptr() as *const libc::iovec) };
-    let to_read = max_bytes.min(iov.iov_len).min(MAX_DNS_PACKET_BYTES);
+    let to_read = max_bytes.min(iov.iov_len).min(cap);
     read_tracee_bytes(pid, iov.iov_base as usize, to_read)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn read_mmsghdr_len(pid: Pid, mmsghdr_ptr: usize) -> Option<usize> {
     if mmsghdr_ptr == 0 {
         return None;
@@ -1308,7 +1767,7 @@ fn read_mmsghdr_len(pid: Pid, mmsghdr_ptr: usize) -> Option<usize> {
     Some(mhdr.msg_len as usize)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn classify_open_flags(flags: libc::c_int) -> (bool, bool, bool) {
     let accmode = flags & libc::O_ACCMODE;
     let created = (flags & libc::O_CREAT) != 0;
@@ -1318,7 +1777,7 @@ fn classify_open_flags(flags: libc::c_int) -> (bool, bool, bool) {
     (is_read, is_write, created)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn resolve_tracee_path(pid: Pid, dirfd: i32, raw: &str, fallback_cwd: &Path) -> PathBuf {
     let raw_path = Path::new(raw);
     if raw_path.is_absolute() {
@@ -1336,7 +1795,7 @@ fn resolve_tracee_path(pid: Pid, dirfd: i32, raw: &str, fallback_cwd: &Path) -> 
     normalize_lexical_path(&base, raw_path)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn inspect_exec_env(
     pid: Pid,
     envp_addr: usize,
@@ -1375,7 +1834,25 @@ fn inspect_exec_env(
     (context_label, env_keys)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn read_sockaddr_unix_path(pid: Pid, addr: usize, addr_len: usize) -> Option<String> {
+    if addr == 0 || addr_len < 3 {
+        return None;
+    }
+    let buf = read_tracee_bytes(pid, addr, addr_len)?;
+    let family = u16::from_ne_bytes([buf[0], buf[1]]) as libc::c_int;
+    if family != libc::AF_UNIX {
+        return None;
+    }
+    let raw = &buf[2..];
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    if end == 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&raw[..end]).into_owned())
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn read_sockaddr_ip_port(pid: Pid, addr: usize, addr_len: usize) -> Option<(IpAddr, u16)> {
     if addr == 0 || addr_len < 4 {
         return None;
@@ -1403,7 +1880,7 @@ fn read_sockaddr_ip_port(pid: Pid, addr: usize, addr_len: usize) -> Option<(IpAd
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn read_string_array(pid: Pid, array_addr: usize, max_items: usize, max_len: usize) -> Vec<String> {
     if array_addr == 0 {
         return Vec::new();
@@ -1429,7 +1906,7 @@ fn read_string_array(pid: Pid, array_addr: usize, max_items: usize, max_len: usi
 
 /// Read up to `max_len` bytes of a NUL-terminated string from tracee memory without
 /// crossing an unmapped page boundary inside a single `process_vm_readv` call.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn read_tracee_cstring(pid: Pid, addr: usize, max_len: usize) -> Option<String> {
     if addr == 0 || max_len == 0 {
         return None;
@@ -1457,7 +1934,7 @@ fn read_tracee_cstring(pid: Pid, addr: usize, max_len: usize) -> Option<String> 
         .map(|s| s.to_string_lossy().into_owned())
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn read_tracee_bytes(pid: Pid, addr: usize, len: usize) -> Option<Vec<u8>> {
     if addr == 0 || len == 0 {
         return None;
@@ -1478,7 +1955,7 @@ fn read_tracee_bytes(pid: Pid, addr: usize, len: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn read_tracee_bytes_single_page(pid: Pid, addr: usize, len: usize) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; len];
     let mut local = [IoSliceMut::new(&mut buf)];
@@ -1494,7 +1971,7 @@ fn read_tracee_bytes_single_page(pid: Pid, addr: usize, len: usize) -> Option<Ve
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn read_tracee_bytes_ptrace(pid: Pid, addr: usize, len: usize) -> Option<Vec<u8>> {
     let word_size = std::mem::size_of::<libc::c_long>();
     let mut out = Vec::with_capacity(len);

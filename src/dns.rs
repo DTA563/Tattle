@@ -348,7 +348,10 @@ pub fn parse_varlink_resolve_response(buf: &[u8]) -> Option<ParsedDnsPacket> {
         if host.is_empty() {
             continue;
         }
-        let Some(addresses) = params.get("addresses").and_then(serde_json::Value::as_array) else {
+        let Some(addresses) = params
+            .get("addresses")
+            .and_then(serde_json::Value::as_array)
+        else {
             continue;
         };
 
