@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -135,5 +135,82 @@ pub fn default_tracer(backend: Option<&str>) -> Result<Box<dyn Tracer>, TracerEr
         Err(TracerError::UnsupportedPlatform(
             "no tracing backend is available for this platform",
         ))
+    }
+}
+
+/// Locate a companion cdylib (hook DLL / preload `.so` or `.dylib`).
+///
+/// Checks, in order:
+/// 1. Explicit path from `env_var` (if set and exists as a file).
+/// 2. Ancestors of `current_exe()` up to 7 levels (covering `target/<profile>/`,
+///    `target/<profile>/deps/`, and Cargo 1.101 `target/<profile>/build/<pkg>/<hash>/out/`).
+/// 3. `target/debug/<file_name>` and `target/release/<file_name>` relative to CWD
+///    and `CARGO_MANIFEST_DIR` (if set at runtime).
+pub(crate) fn locate_companion_lib(env_var: &str, file_name: &str) -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os(env_var) {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(found) = locate_companion_lib_from(&exe, file_name) {
+            return Some(found);
+        }
+    }
+
+    for base in [
+        Some(PathBuf::from(".")),
+        std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for profile in ["debug", "release"] {
+            let candidate = base.join("target").join(profile).join(file_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+fn locate_companion_lib_from(exe_path: &Path, file_name: &str) -> Option<PathBuf> {
+    for dir in exe_path.ancestors().skip(1).take(7) {
+        let direct = dir.join(file_name);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let in_deps = dir.join("deps").join(file_name);
+        if in_deps.is_file() {
+            return Some(in_deps);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locates_companion_lib_across_cargo_1101_build_dir_layout() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let profile_dir = tmp.path().join("target").join("debug");
+        let lib_path = profile_dir.join("libtattle_test.so");
+        let nested_out = profile_dir
+            .join("build")
+            .join("tattle")
+            .join("abc123def456")
+            .join("out");
+        std::fs::create_dir_all(&nested_out).expect("create nested out dir");
+        std::fs::write(&lib_path, b"stub").expect("write stub lib");
+
+        let fake_exe = nested_out.join("integration_test");
+        let found = locate_companion_lib_from(&fake_exe, "libtattle_test.so");
+        assert_eq!(found.as_deref(), Some(lib_path.as_path()));
     }
 }

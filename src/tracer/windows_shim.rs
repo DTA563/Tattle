@@ -249,33 +249,13 @@ pub fn build_command_line(args: &[String]) -> String {
 }
 
 fn locate_hook_dll() -> Result<PathBuf, TracerError> {
-    if let Some(explicit) = std::env::var_os("TATTLE_WIN_HOOK_DLL") {
-        let path = PathBuf::from(explicit);
-        if path.is_file() {
-            return Ok(path);
-        }
-    }
-
-    let exe = std::env::current_exe().map_err(|e| {
-        TracerError::SpawnFailed(format!("failed to resolve current executable path: {e}"))
-    })?;
-    if let Some(exe_dir) = exe.parent() {
-        let candidate = exe_dir.join("tattle_win_hook.dll");
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-        // Integration tests execute from target/<profile>/deps/.
-        if let Some(parent) = exe_dir.parent() {
-            let parent_candidate = parent.join("tattle_win_hook.dll");
-            if parent_candidate.is_file() {
-                return Ok(parent_candidate);
-            }
-        }
-    }
-
-    Err(TracerError::SpawnFailed(
-        "could not locate tattle_win_hook.dll; build it with `cargo build -p tattle-win-hook` or set TATTLE_WIN_HOOK_DLL".to_string(),
-    ))
+    crate::tracer::locate_companion_lib("TATTLE_WIN_HOOK_DLL", "tattle_win_hook.dll").ok_or_else(
+        || {
+            TracerError::SpawnFailed(
+                "could not locate tattle_win_hook.dll; build it with `cargo build -p tattle-win-hook` or set TATTLE_WIN_HOOK_DLL".to_string(),
+            )
+        },
+    )
 }
 
 fn wildcard_match_ci(pattern: &str, text: &str) -> bool {

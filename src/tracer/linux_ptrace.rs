@@ -224,19 +224,7 @@ impl Drop for EnvPipeReader {
 
 #[cfg(target_arch = "x86_64")]
 fn find_preload_so() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let exe_dir = exe.parent()?;
-    let direct = exe_dir.join(ENV_PRELOAD_LIB_NAME);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    if let Some(parent) = exe_dir.parent() {
-        let up = parent.join(ENV_PRELOAD_LIB_NAME);
-        if up.is_file() {
-            return Some(up);
-        }
-    }
-    None
+    crate::tracer::locate_companion_lib("TATTLE_LINUX_ENV_PRELOAD", ENV_PRELOAD_LIB_NAME)
 }
 
 #[cfg(target_arch = "x86_64")]

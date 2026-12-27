@@ -309,32 +309,11 @@ impl Default for MacOsShimTracer {
 }
 
 fn locate_preload_dylib() -> Result<PathBuf, TracerError> {
-    if let Ok(explicit) = std::env::var("TATTLE_MACOS_PRELOAD") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Ok(p);
-        }
-    }
-
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            let direct = exe_dir.join(DYLIB_NAME);
-            if direct.is_file() {
-                return Ok(direct);
-            }
-            // Integration tests run from target/<profile>/deps/.
-            if let Some(parent) = exe_dir.parent() {
-                let up = parent.join(DYLIB_NAME);
-                if up.is_file() {
-                    return Ok(up);
-                }
-            }
-        }
-    }
-
-    Err(TracerError::TracingFailed(format!(
-        "could not locate {DYLIB_NAME}; set TATTLE_MACOS_PRELOAD or build tattle-macos-preload"
-    )))
+    crate::tracer::locate_companion_lib("TATTLE_MACOS_PRELOAD", DYLIB_NAME).ok_or_else(|| {
+        TracerError::TracingFailed(format!(
+            "could not locate {DYLIB_NAME}; set TATTLE_MACOS_PRELOAD or build tattle-macos-preload"
+        ))
+    })
 }
 
 fn resolve_executable(cmd0: &str, cwd: &Path) -> Option<PathBuf> {
