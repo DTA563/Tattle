@@ -12,6 +12,7 @@ jobs:
   linux:
     name: Linux (ptrace + LD_PRELOAD + unit tests)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -41,6 +42,7 @@ jobs:
   macos:
     name: macOS (DYLD interpose + unit tests)
     runs-on: macos-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -62,6 +64,7 @@ jobs:
   windows:
     name: Windows (IAT hook DLL + unit tests)
     runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 

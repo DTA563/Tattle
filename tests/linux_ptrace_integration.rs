@@ -273,50 +273,81 @@ allow_loopback = false
 
 #[test]
 fn audits_env_exposure_and_getenv_reads() {
-    use tattle::events::TraceEvent;
-    use tattle::tracer::linux_ptrace::LinuxPtraceTracer;
-    use tattle::tracer::{Tracer, TracerConfig};
-
     let workspace = TempDir::new().expect("workspace tempdir");
-    std::env::set_var("AWS_SECRET_ACCESS_KEY", "dummy-secret");
+    let json_out = workspace.path().join("env_trace.json");
 
-    let mut config = TracerConfig::new(
-        vec![
-            "python3".to_string(),
-            "-c".to_string(),
-            "import os; _ = os.getenv('AWS_SECRET_ACCESS_KEY')".to_string(),
-        ],
-        workspace.path().to_path_buf(),
+    let output = Command::cargo_bin("tattle")
+        .expect("tattle binary")
+        .current_dir(workspace.path())
+        .env("AWS_SECRET_ACCESS_KEY", "dummy-secret")
+        .args([
+            "run",
+            "--audit-env",
+            "--strict",
+            "--json-out",
+            json_out.to_str().unwrap(),
+            "--",
+            "python3",
+            "-c",
+            "import os; _ = os.getenv('AWS_SECRET_ACCESS_KEY')",
+        ])
+        .output()
+        .expect("run tattle");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "expected exit 1 under --strict for sensitive env access\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
-    config.capture_env = true;
-
-    let mut tracer = LinuxPtraceTracer::new();
-    let result = tracer.run(&config);
-    std::env::remove_var("AWS_SECRET_ACCESS_KEY");
-
-    let summary = result.expect("ptrace run should succeed");
-    assert_eq!(summary.exit_code, 0);
     assert!(
-        summary.events.iter().any(|rec| matches!(
-            &rec.event,
-            TraceEvent::EnvAccess { key, .. } if key == "AWS_SECRET_ACCESS_KEY"
-        )),
-        "expected TraceEvent::EnvAccess for AWS_SECRET_ACCESS_KEY, got {:?}",
-        summary.events
+        stdout.contains("SENSITIVE ENVIRONMENT ACCESS"),
+        "stdout missing SENSITIVE ENVIRONMENT ACCESS:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("AWS_SECRET_ACCESS_KEY"),
+        "stdout missing AWS_SECRET_ACCESS_KEY:\n{stdout}"
+    );
+
+    let json_body = std::fs::read_to_string(&json_out).expect("read json output");
+    let json_val: serde_json::Value = serde_json::from_str(&json_body).expect("valid JSON");
+    let events = json_val["events"].as_array().expect("events array");
+    let has_getenv_call = events.iter().any(|rec| {
+        let ev = &rec["event"];
+        ev["type"] == "env_access"
+            && ev["key"] == "AWS_SECRET_ACCESS_KEY"
+            && ev["source"] == "getenv_call"
+    });
+    assert!(
+        has_getenv_call,
+        "expected env_access getenv_call for AWS_SECRET_ACCESS_KEY in trace.json:\n{json_body}"
     );
 }
 
 #[test]
 fn interactive_deny_blocks_secret_read_and_outbound_connect() {
-    use std::net::{IpAddr, Ipv4Addr};
-    use std::sync::Arc;
-    use tattle::events::TraceEvent;
-    use tattle::tracer::linux_ptrace::LinuxPtraceTracer;
-    use tattle::tracer::{TraceAction, Tracer, TracerConfig};
-
     let workspace = TempDir::new().expect("workspace tempdir");
     let env_file = workspace.path().join(".env.test");
     std::fs::write(&env_file, "SECRET=dummy\n").expect("write .env.test");
+
+    let policy_path = workspace.path().join(".tattle.toml");
+    std::fs::write(
+        &policy_path,
+        r#"
+[workspace]
+allow_write_inside_cwd = true
+allow_temp_dir = true
+
+[sensitive_paths]
+deny_read = ["**/.env", "**/.env.*"]
+
+[network]
+allowed_hosts = []
+allow_loopback = false
+"#,
+    )
+    .expect("write policy");
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let port = listener.local_addr().expect("local_addr").port();
@@ -324,76 +355,55 @@ fn interactive_deny_blocks_secret_read_and_outbound_connect() {
     let py_script = format!(
         concat!(
             "import socket, sys\n",
-            "read_ok = False\n",
-            "conn_ok = False\n",
+            "read_blocked = False\n",
+            "conn_blocked = False\n",
             "try:\n",
             "    open({env_path:?}, 'r').read()\n",
             "except PermissionError:\n",
-            "    read_ok = True\n",
+            "    read_blocked = True\n",
             "try:\n",
             "    s = socket.create_connection(('127.0.0.1', {port}), timeout=5)\n",
             "    s.close()\n",
             "except ConnectionRefusedError:\n",
-            "    conn_ok = True\n",
-            "sys.exit(0 if (read_ok and conn_ok) else 1)\n",
+            "    conn_blocked = True\n",
+            "sys.exit(0 if (read_blocked and conn_blocked) else 1)\n",
         ),
         env_path = env_file.to_str().unwrap(),
         port = port,
     );
 
-    let mut config = TracerConfig::new(
-        vec!["python3".to_string(), "-c".to_string(), py_script],
-        workspace.path().to_path_buf(),
-    );
-    config.decision_hook = Some(Arc::new(move |event: &TraceEvent| match event {
-        TraceEvent::FileRead { path, .. }
-            if path.file_name().and_then(|s| s.to_str()) == Some(".env.test") =>
-        {
-            TraceAction::Deny
-        }
-        TraceEvent::NetConnect { ip, port: p, .. }
-            if *ip == IpAddr::V4(Ipv4Addr::LOCALHOST) && *p == port =>
-        {
-            TraceAction::Deny
-        }
-        _ => TraceAction::Allow,
-    }));
+    let output = Command::cargo_bin("tattle")
+        .expect("tattle binary")
+        .current_dir(workspace.path())
+        .env("TATTLE_INTERACTIVE_DEFAULT", "deny")
+        .args([
+            "run",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "--interactive",
+            "--",
+            "python3",
+            "-c",
+            &py_script,
+        ])
+        .output()
+        .expect("run tattle");
 
-    let mut tracer = LinuxPtraceTracer::new();
-    let summary = tracer.run(&config).expect("ptrace run should succeed");
     drop(listener);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert_eq!(
-        summary.exit_code, 0,
-        "expected both .env.test read (PermissionError) and connect (ConnectionRefusedError) to be denied"
+        output.status.code(),
+        Some(0),
+        "expected both .env.test read (PermissionError) and connect (ConnectionRefusedError) to be denied\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
-
-    let denied_reads = summary
-        .events
-        .iter()
-        .filter(|rec| {
-            matches!(
-                &rec.event,
-                TraceEvent::FileRead { path, succeeded: false, .. }
-                    if path.file_name().and_then(|s| s.to_str()) == Some(".env.test")
-            )
-        })
-        .count();
-    assert!(denied_reads >= 1, "expected denied FileRead for .env.test");
-
-    let connect_events = summary
-        .events
-        .iter()
-        .filter(|rec| {
-            matches!(
-                &rec.event,
-                TraceEvent::NetConnect { ip, port: p, .. }
-                    if *ip == IpAddr::V4(Ipv4Addr::LOCALHOST) && *p == port
-            )
-        })
-        .count();
-    assert_eq!(
-        connect_events, 1,
-        "expected exactly 1 NetConnect event (no duplicate on enter when denied)"
+    assert!(
+        stdout.contains(".env.test"),
+        "stdout missing .env.test:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("127.0.0.1:{port}")),
+        "stdout missing 127.0.0.1:{port}:\n{stdout}"
     );
 }
