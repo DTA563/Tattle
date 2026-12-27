@@ -289,7 +289,9 @@ fn audits_env_exposure_and_getenv_reads() {
             "--",
             "python3",
             "-c",
-            "import os; _ = os.getenv('AWS_SECRET_ACCESS_KEY')",
+            // CPython's os.getenv() reads its cached os.environ dict rather than calling libc getenv().
+            // Call libc getenv() directly via ctypes as well so both exec_env and getenv_call are exercised.
+            "import ctypes, os; _ = os.getenv('AWS_SECRET_ACCESS_KEY'); ctypes.CDLL(None).getenv(b'AWS_SECRET_ACCESS_KEY')",
         ])
         .output()
         .expect("run tattle");
