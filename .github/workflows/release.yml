@@ -1,0 +1,122 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+            lib_file: libtattle_linux_env_preload.so
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            ext: tar.gz
+            lib_file: libtattle_linux_env_preload.so
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            ext: tar.gz
+            lib_file: libtattle_macos_preload.dylib
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
+            lib_file: tattle_win_hook.dll
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release workspace
+        run: cargo build --release --workspace --target ${{ matrix.target }}
+
+      - name: Package release archive (Unix)
+        if: matrix.ext == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-dev}"
+          DIST="dist"
+          mkdir -p "${DIST}"
+          cp "target/${{ matrix.target }}/release/tattle" "${DIST}/tattle"
+          cp "target/${{ matrix.target }}/release/${{ matrix.lib_file }}" "${DIST}/${{ matrix.lib_file }}"
+          cp LICENSE README.md .tattle.toml.example "${DIST}/"
+          chmod +x "${DIST}/tattle"
+          tar -czf "tattle-${TAG}-${{ matrix.target }}.tar.gz" -C "${DIST}" .
+
+      - name: Package release archive (Windows)
+        if: matrix.ext == 'zip'
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
+          $dist = "dist"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/tattle.exe" "$dist/tattle.exe"
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.lib_file }}" "$dist/${{ matrix.lib_file }}"
+          Copy-Item "LICENSE","README.md",".tattle.toml.example" $dist
+          Compress-Archive -Path "$dist/*" -DestinationPath "tattle-$tag-${{ matrix.target }}.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: tattle-*.${{ matrix.ext }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd artifacts
+          sha256sum tattle-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          NOTES=$(cat <<'EOF'
+          Tattle release with prebuilt binaries and companion tracing libraries for Linux (x86_64, aarch64), macOS (arm64), and Windows (x64).
+
+          Verify downloads against SHA256SUMS.txt before installing.
+          EOF
+          )
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" artifacts/* --clobber
+          else
+            gh release create "${TAG}" artifacts/* --title "Tattle ${TAG}" --notes "${NOTES}"
+          fi

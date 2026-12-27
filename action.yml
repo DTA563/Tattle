@@ -1,0 +1,164 @@
+name: Tattle Behavior Monitor
+description: Trace package installs and scripts to catch secret file reads, unexpected writes, and suspicious outbound connections.
+author: Abe David
+
+branding:
+  icon: shield
+  color: red
+
+inputs:
+  command:
+    description: Command to run under Tattle tracing (for example, "npm install").
+    required: true
+  policy:
+    description: Optional path to a .tattle.toml policy file.
+    required: false
+    default: ""
+  strict:
+    description: Exit with code 1 when any flagged event is detected.
+    required: false
+    default: "true"
+  audit-env:
+    description: Audit sensitive environment variable exposure and runtime reads.
+    required: false
+    default: "false"
+  scrub-env:
+    description: Scrub sensitive environment variables before launching the command.
+    required: false
+    default: "false"
+  sarif-out:
+    description: Path to write SARIF v2.1.0 output. Set empty to disable.
+    required: false
+    default: "tattle-results.sarif"
+  json-out:
+    description: Optional path to write raw JSON trace output.
+    required: false
+    default: ""
+  version:
+    description: Tattle release tag to download (for example, "v0.4.0").
+    required: false
+    default: "v0.4.0"
+
+outputs:
+  exit-code:
+    description: Exit code returned by tattle run.
+    value: ${{ steps.run-tattle.outputs.exit-code }}
+  sarif-path:
+    description: Path to the generated SARIF file when enabled.
+    value: ${{ inputs.sarif-out }}
+
+runs:
+  using: composite
+  steps:
+    - name: Download and verify Tattle release binary
+      id: install
+      shell: bash
+      env:
+        TATTLE_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        OS="$(uname -s)"
+        ARCH="$(uname -m)"
+        case "${OS}_${ARCH}" in
+          Linux_x86_64)
+            TARGET="x86_64-unknown-linux-gnu"
+            EXT="tar.gz"
+            ;;
+          Linux_aarch64|Linux_arm64)
+            TARGET="aarch64-unknown-linux-gnu"
+            EXT="tar.gz"
+            ;;
+          Darwin_arm64|Darwin_aarch64)
+            TARGET="aarch64-apple-darwin"
+            EXT="tar.gz"
+            ;;
+          MINGW*_x86_64|MSYS*_x86_64|CYGWIN*_x86_64)
+            TARGET="x86_64-pc-windows-msvc"
+            EXT="zip"
+            ;;
+          *)
+            echo "::error::Unsupported runner platform: ${OS} ${ARCH}"
+            exit 1
+            ;;
+        esac
+
+        ARCHIVE="tattle-${TATTLE_VERSION}-${TARGET}.${EXT}"
+        BASE_URL="https://github.com/DTA563/Tattle/releases/download/${TATTLE_VERSION}"
+        TMP_DIR="$(mktemp -d)"
+
+        curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+        curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+
+        EXPECTED="$(grep "  ${ARCHIVE}\$" "${TMP_DIR}/SHA256SUMS.txt" | awk '{print $1}')"
+        if [ -z "${EXPECTED}" ]; then
+          echo "::error::Checksum for ${ARCHIVE} not found in SHA256SUMS.txt"
+          exit 1
+        fi
+
+        if command -v sha256sum >/dev/null 2>&1; then
+          ACTUAL="$(sha256sum "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
+        else
+          ACTUAL="$(shasum -a 256 "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
+        fi
+
+        if [ "${EXPECTED}" != "${ACTUAL}" ]; then
+          echo "::error::Checksum mismatch for ${ARCHIVE}: expected ${EXPECTED}, got ${ACTUAL}"
+          exit 1
+        fi
+
+        INSTALL_DIR="${RUNNER_TEMP}/tattle-${TATTLE_VERSION}"
+        mkdir -p "${INSTALL_DIR}"
+        if [ "${EXT}" = "tar.gz" ]; then
+          tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${INSTALL_DIR}"
+          BIN_PATH="${INSTALL_DIR}/tattle"
+          chmod +x "${BIN_PATH}"
+        else
+          unzip -oq "${TMP_DIR}/${ARCHIVE}" -d "${INSTALL_DIR}"
+          BIN_PATH="${INSTALL_DIR}/tattle.exe"
+        fi
+        rm -rf "${TMP_DIR}"
+        echo "bin=${BIN_PATH}" >> "${GITHUB_OUTPUT}"
+
+    - name: Run command under Tattle
+      id: run-tattle
+      shell: bash
+      env:
+        TATTLE_BIN: ${{ steps.install.outputs.bin }}
+        TATTLE_CMD: ${{ inputs.command }}
+        TATTLE_POLICY: ${{ inputs.policy }}
+        TATTLE_STRICT: ${{ inputs.strict }}
+        TATTLE_AUDIT_ENV: ${{ inputs.audit-env }}
+        TATTLE_SCRUB_ENV: ${{ inputs.scrub-env }}
+        TATTLE_SARIF_OUT: ${{ inputs.sarif-out }}
+        TATTLE_JSON_OUT: ${{ inputs.json-out }}
+      run: |
+        set -euo pipefail
+        ARGS=("run")
+        if [ -n "${TATTLE_POLICY}" ]; then
+          ARGS+=("--policy" "${TATTLE_POLICY}")
+        fi
+        if [ "${TATTLE_STRICT}" = "true" ]; then
+          ARGS+=("--strict")
+        fi
+        if [ "${TATTLE_AUDIT_ENV}" = "true" ]; then
+          ARGS+=("--audit-env")
+        fi
+        if [ "${TATTLE_SCRUB_ENV}" = "true" ]; then
+          ARGS+=("--scrub-env")
+        fi
+        if [ -n "${TATTLE_SARIF_OUT}" ]; then
+          ARGS+=("--sarif-out" "${TATTLE_SARIF_OUT}")
+        fi
+        if [ -n "${TATTLE_JSON_OUT}" ]; then
+          ARGS+=("--json-out" "${TATTLE_JSON_OUT}")
+        fi
+        ARGS+=("--")
+        read -r -a CMD_PARTS <<< "${TATTLE_CMD}"
+        ARGS+=("${CMD_PARTS[@]}")
+
+        set +e
+        "${TATTLE_BIN}" "${ARGS[@]}"
+        CODE=$?
+        set -e
+        echo "exit-code=${CODE}" >> "${GITHUB_OUTPUT}"
+        exit "${CODE}"

@@ -10,7 +10,7 @@ env:
 
 jobs:
   linux:
-    name: Linux (ptrace + LD_PRELOAD + unit tests)
+    name: Linux x86_64 (ptrace + seccomp + LD_PRELOAD)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -31,13 +31,58 @@ jobs:
       - name: Build workspace (including libtattle_linux_env_preload.so)
         run: cargo build --workspace
 
-      - name: Run tests (including live Linux ptrace, DNS, env, and blocking tests)
+      - name: Run tests (including live Linux ptrace, seccomp, DNS, env, and blocking tests)
         run: cargo test --workspace --verbose
 
-      - name: Run overhead benchmark (release build)
+      - name: Run real-world npm install smoke test
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          cat > "${WORK}/package.json" <<'EOF'
+          {"name":"tattle-smoke","private":true,"dependencies":{"ms":"2.1.3"}}
+          EOF
+          cat > "${WORK}/.tattle.toml" <<'EOF'
+          [workspace]
+          allow_write_inside_cwd = true
+          allow_temp_dir = true
+          allowed_write_paths = ["~/.npm/**", "~/.cache/**"]
+          [network]
+          allowed_hosts = ["registry.npmjs.org", "*.npmjs.org"]
+          allow_loopback = false
+          EOF
+          cd "${WORK}"
+          "${GITHUB_WORKSPACE}/target/debug/tattle" run --policy .tattle.toml -- npm install --ignore-scripts --no-audit --no-fund
+          rm -rf "${WORK}"
+
+      - name: Compare seccomp-bpf fast-path vs classic ptrace overhead
         run: |
           cargo build --release --workspace
+          echo "=== seccomp-bpf fast-path ==="
           ./benches/trace_overhead.sh ./target/release/tattle
+          echo "=== classic ptrace (TATTLE_NO_SECCOMP=1) ==="
+          TATTLE_NO_SECCOMP=1 ./benches/trace_overhead.sh ./target/release/tattle
+
+  linux-arm64:
+    name: Linux aarch64 (ptrace + seccomp + LD_PRELOAD)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build workspace (including libtattle_linux_env_preload.so)
+        run: cargo build --workspace
+
+      - name: Run tests (including live aarch64 ptrace integration tests)
+        run: cargo test --workspace --verbose
 
   macos:
     name: macOS (DYLD interpose + unit tests)
