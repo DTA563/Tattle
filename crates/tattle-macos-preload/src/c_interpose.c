@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 /* Rust hook entry points implemented in src/lib.rs. */
+extern void tattle_mark_ready(void);
 extern int tattle_hook_open(const char *path, int oflag, mode_t mode);
 extern int tattle_hook_openat(int fd, const char *path, int oflag, mode_t mode);
 extern int tattle_hook_unlink(const char *path);
@@ -157,5 +158,15 @@ TATTLE_INTERPOSE(tattle_hook_getenv, getenv);
 TATTLE_INTERPOSE(tattle_hook_posix_spawn, posix_spawn);
 TATTLE_INTERPOSE(tattle_hook_posix_spawnp, posix_spawnp);
 TATTLE_INTERPOSE(tattle_hook_execve, execve);
+
+/*
+ * Mark the preload library ready only after dyld finishes initializing
+ * libSystem (libmalloc, libpthread, TLS). Earlier calls (e.g. libmalloc_init
+ * invoking getenv("Malloc*")) pass straight through without TLS or allocation.
+ */
+__attribute__((constructor))
+static void tattle_ctor(void) {
+    tattle_mark_ready();
+}
 
 #endif /* defined(__APPLE__) && defined(__MACH__) */

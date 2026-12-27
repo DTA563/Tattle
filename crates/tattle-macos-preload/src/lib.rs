@@ -6,9 +6,17 @@ mod macos {
     use std::ffi::{CStr, CString};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use libc::{c_char, c_int, c_void, mode_t, pid_t, sockaddr, socklen_t};
     use serde::Serialize;
+
+    static TATTLE_READY: AtomicBool = AtomicBool::new(false);
+
+    #[no_mangle]
+    pub extern "C" fn tattle_mark_ready() {
+        TATTLE_READY.store(true, Ordering::Release);
+    }
 
     const MAX_PATH_BUF: usize = 1024;
     const MAX_ARGV_SCAN: usize = 128;
@@ -108,11 +116,6 @@ mod macos {
             hostname: &'a str,
             resolved_ips: Vec<String>,
         },
-        EnvAccess {
-            pid: u32,
-            key: &'a str,
-            source: &'a str,
-        },
     }
 
     struct ThreadIpc {
@@ -178,7 +181,7 @@ mod macos {
             }
 
             let rc = unsafe {
-                libc::connect(
+                tattle_real_connect(
                     fd,
                     (&addr as *const libc::sockaddr_un).cast(),
                     std::mem::size_of::<libc::sockaddr_un>() as socklen_t,
@@ -220,6 +223,10 @@ mod macos {
 
     impl ReentrancyGuard {
         fn enter() -> Option<Self> {
+            // Never touch TLS or malloc before dyld completes libSystem initialization.
+            if !TATTLE_READY.load(Ordering::Acquire) {
+                return None;
+            }
             IN_HOOK.with(|flag| {
                 if flag.get() {
                     None
@@ -796,6 +803,85 @@ mod macos {
         }
     }
 
+    fn write_u32_decimal(mut n: u32, out: &mut [u8], pos: &mut usize) -> bool {
+        let mut digits = [0u8; 10];
+        let mut len = 0usize;
+        if n == 0 {
+            digits[0] = b'0';
+            len = 1;
+        } else {
+            while n > 0 {
+                digits[len] = b'0' + (n % 10) as u8;
+                n /= 10;
+                len += 1;
+            }
+        }
+        if *pos + len > out.len() {
+            return false;
+        }
+        for i in (0..len).rev() {
+            out[*pos] = digits[i];
+            *pos += 1;
+        }
+        true
+    }
+
+    fn emit_env_access_stack(pid: u32, key: &[u8]) {
+        let mut buf = [0u8; 512];
+        let mut pos = 0usize;
+        let prefix = b"{\"gate\":false,\"event\":{\"type\":\"env_access\",\"pid\":";
+        let mid = b",\"key\":\"";
+        let suffix = b"\",\"source\":\"getenv_call\"}}\n";
+        if prefix.len() >= buf.len() {
+            return;
+        }
+        buf[..prefix.len()].copy_from_slice(prefix);
+        pos += prefix.len();
+        if !write_u32_decimal(pid, &mut buf, &mut pos) {
+            return;
+        }
+        if pos + mid.len() >= buf.len() {
+            return;
+        }
+        buf[pos..pos + mid.len()].copy_from_slice(mid);
+        pos += mid.len();
+
+        for &b in key {
+            if b == b'"' || b == b'\\' {
+                if pos + 2 > buf.len() - suffix.len() {
+                    return;
+                }
+                buf[pos] = b'\\';
+                buf[pos + 1] = b;
+                pos += 2;
+            } else if (0x20..0x7f).contains(&b) {
+                if pos + 1 > buf.len() - suffix.len() {
+                    return;
+                }
+                buf[pos] = b;
+                pos += 1;
+            }
+        }
+
+        if pos + suffix.len() > buf.len() {
+            return;
+        }
+        buf[pos..pos + suffix.len()].copy_from_slice(suffix);
+        pos += suffix.len();
+        let payload = &buf[..pos];
+
+        IPC.with(|cell| {
+            let mut ipc = cell.borrow_mut();
+            let fd = ipc.ensure_connected();
+            if fd < 0 {
+                return;
+            }
+            if !unsafe { write_all_fd(fd, payload) } {
+                ipc.close();
+            }
+        });
+    }
+
     #[no_mangle]
     pub unsafe extern "C" fn tattle_hook_getenv(name: *const c_char) -> *mut c_char {
         let Some(_guard) = ReentrancyGuard::enter() else {
@@ -806,13 +892,7 @@ mod macos {
         if !name.is_null() && env_is_one(ENV_CAPTURE_ENV) {
             let bytes = CStr::from_ptr(name).to_bytes();
             if !bytes.is_empty() && !bytes.starts_with(b"TATTLE_") {
-                if let Ok(key) = std::str::from_utf8(bytes) {
-                    emit_event(WireEvent::EnvAccess {
-                        pid: libc::getpid() as u32,
-                        key,
-                        source: "getenv_call",
-                    });
-                }
+                emit_env_access_stack(libc::getpid() as u32, bytes);
             }
         }
 

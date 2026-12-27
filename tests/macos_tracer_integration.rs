@@ -50,8 +50,8 @@ fn spawn_local_listener() -> (u16, thread::JoinHandle<()>) {
 /// Self-re-exec helper test: runs only when `TATTLE_MACOS_TEST_CHILD=1`.
 /// Using our own test binary avoids macOS SIP stripping DYLD_INSERT_LIBRARIES.
 #[test]
+#[ignore = "helper test executed only as a child process by macos integration tests"]
 fn macos_child_helper() {
-    let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if std::env::var("TATTLE_MACOS_TEST_CHILD").as_deref() != Ok("1") {
         return;
     }
@@ -166,6 +166,7 @@ fn captures_file_env_and_network_events_from_non_sip_child() {
     let mut cfg = TracerConfig::new(
         vec![
             self_exe.to_string_lossy().into_owned(),
+            "--ignored".to_string(),
             "--exact".to_string(),
             "macos_child_helper".to_string(),
             "--nocapture".to_string(),
@@ -259,6 +260,7 @@ fn interactive_deny_blocks_env_read_and_tcp_connect() {
     let mut cfg = TracerConfig::new(
         vec![
             self_exe.to_string_lossy().into_owned(),
+            "--ignored".to_string(),
             "--exact".to_string(),
             "macos_child_helper".to_string(),
             "--nocapture".to_string(),
