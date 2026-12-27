@@ -1,7 +1,12 @@
 [workspace]
 allow_write_inside_cwd = true
 allow_temp_dir = true
-allowed_write_paths = []
+allowed_write_paths = [
+  # Uncomment common package-manager cache paths as needed:
+  # "~/.npm/_cacache/**",
+  # "~/.cache/pip/**",
+  # "~/.cargo/**",
+]
 
 [sensitive_paths]
 deny_read = [
@@ -25,6 +30,9 @@ allowed_hosts = [
   "*.npmjs.org",
   "pypi.org",
   "files.pythonhosted.org",
+  "crates.io",
+  "static.crates.io",
+  "index.crates.io",
   "github.com",
 ]
 allowed_cidrs = []

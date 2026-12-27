@@ -48,10 +48,17 @@ pub fn path_to_slash_string(path: &Path) -> String {
     }
 }
 
-/// Return true if `path` is a benign character device write sink (e.g. `/dev/null`).
+/// Return true if `path` is a benign character device write sink (e.g. `/dev/null`, `NUL`).
 pub fn is_benign_device_write(path: &Path) -> bool {
     let s = path_to_slash_string(path);
-    matches!(s.as_str(), "/dev/null" | "/dev/tty")
+    if matches!(s.as_str(), "/dev/null" | "/dev/tty") {
+        return true;
+    }
+    let upper = s.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "NUL" | "//./NUL" | "CONOUT$" | "CONIN$" | "CON"
+    )
 }
 
 /// Return true if `path` is standard OS/runtime library read noise.
@@ -69,6 +76,9 @@ pub fn is_system_noise_read(path: &Path) -> bool {
         "/etc/resolv.conf",
         "/etc/host.conf",
         "/etc/gai.conf",
+        "/etc/hosts",
+        "/etc/services",
+        "/etc/protocols",
         "/proc/stat",
         "/proc/meminfo",
         "/proc/cpuinfo",
@@ -88,12 +98,23 @@ pub fn is_system_noise_read(path: &Path) -> bool {
         "/lib64/",
         "/usr/lib/",
         "/usr/lib64/",
+        "/usr/local/lib/",
         "/usr/share/locale/",
         "/usr/share/zoneinfo/",
+        "/usr/share/ca-certificates/",
+        "/etc/ssl/certs/",
+        "/etc/ca-certificates/",
+        "/opt/homebrew/lib/",
+        "/opt/homebrew/Cellar/",
         "/proc/self/",
         "/sys/devices/",
     ];
-    PREFIXES.iter().any(|prefix| s.starts_with(prefix))
+    if PREFIXES.iter().any(|prefix| s.starts_with(prefix)) {
+        return true;
+    }
+
+    let lower = s.to_ascii_lowercase();
+    lower.starts_with("c:/windows/system32/") || lower.starts_with("c:/windows/globalization/")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -158,9 +179,18 @@ mod tests {
         )));
         assert!(is_system_noise_read(Path::new("/etc/ld.so.cache")));
         assert!(is_system_noise_read(Path::new("/dev/urandom")));
+        assert!(is_system_noise_read(Path::new(
+            "/etc/ssl/certs/ca-certificates.crt"
+        )));
+        assert!(is_system_noise_read(Path::new("/etc/hosts")));
+        assert!(is_system_noise_read(Path::new(
+            "C:\\Windows\\System32\\tzres.dll"
+        )));
         assert!(!is_system_noise_read(Path::new("/home/dev/.env")));
         assert!(!is_system_noise_read(Path::new("/home/dev/.ssh/id_rsa")));
         assert!(is_benign_device_write(Path::new("/dev/null")));
+        assert!(is_benign_device_write(Path::new("NUL")));
+        assert!(is_benign_device_write(Path::new("CONOUT$")));
         assert!(!is_benign_device_write(Path::new("/home/dev/.bashrc")));
     }
 

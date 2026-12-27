@@ -71,8 +71,12 @@ impl Default for NetworkPolicy {
         Self {
             allowed_hosts: vec![
                 "registry.npmjs.org".to_string(),
+                "*.npmjs.org".to_string(),
                 "pypi.org".to_string(),
                 "files.pythonhosted.org".to_string(),
+                "crates.io".to_string(),
+                "static.crates.io".to_string(),
+                "index.crates.io".to_string(),
                 "github.com".to_string(),
             ],
             allowed_cidrs: Vec::new(),
