@@ -398,6 +398,7 @@ impl Policy {
                         pid,
                         count: 1,
                         rule: Some(rule.to_string()),
+                        ancestry: Vec::new(),
                     })
                 } else {
                     let _ = is_system_noise_read(&norm);
@@ -424,6 +425,7 @@ impl Policy {
                         pid,
                         count: 1,
                         rule: Some("workspace.allow_write_inside_cwd".to_string()),
+                        ancestry: Vec::new(),
                     })
                 } else {
                     None
@@ -446,6 +448,7 @@ impl Policy {
                         pid,
                         count: 1,
                         rule: Some("workspace.allow_write_inside_cwd".to_string()),
+                        ancestry: Vec::new(),
                     })
                 } else {
                     None
@@ -480,6 +483,7 @@ impl Policy {
                     } else {
                         None
                     },
+                    ancestry: Vec::new(),
                 })
             }
             TraceEvent::EnvAccess { key, source, .. } => {
@@ -495,6 +499,7 @@ impl Policy {
                     pid,
                     count: 1,
                     rule: Some("env.sensitive_keys".to_string()),
+                    ancestry: Vec::new(),
                 })
             }
             _ => None,
@@ -518,9 +523,10 @@ impl Policy {
                 .map(|p| p.display_label())
                 .unwrap_or_else(|| format!("pid:{pid}"));
 
-            if let Some(finding) =
+            if let Some(mut finding) =
                 self.evaluate_event_with_label(&recorded.event, &cwd_norm, process_label)
             {
+                finding.ancestry = summary.process_ancestry(pid);
                 findings.push(finding);
             }
         }

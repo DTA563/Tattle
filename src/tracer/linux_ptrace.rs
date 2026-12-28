@@ -1871,32 +1871,19 @@ fn inspect_exec_env(
         return (None, Vec::new());
     }
     let env_entries = read_string_array(pid, envp_addr, MAX_ENV_SCAN, MAX_ENV_BYTES);
-    let mut lifecycle: Option<String> = None;
-    let mut pkg_name: Option<String> = None;
+    let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(env_entries.len());
     let mut env_keys = Vec::new();
 
-    for entry in env_entries {
-        if let Some(val) = entry.strip_prefix("npm_lifecycle_event=") {
-            lifecycle = Some(val.to_string());
-        } else if let Some(val) = entry.strip_prefix("npm_package_name=") {
-            pkg_name = Some(val.to_string());
-        }
-        if capture_env {
-            if let Some((key, _)) = entry.split_once('=') {
-                if !key.is_empty() && !is_internal_tattle_key(key) {
-                    env_keys.push(key.to_string());
-                }
+    for entry in &env_entries {
+        if let Some((key, val)) = entry.split_once('=') {
+            pairs.push((key, val));
+            if capture_env && !key.is_empty() && !is_internal_tattle_key(key) {
+                env_keys.push(key.to_string());
             }
-        } else if lifecycle.is_some() && pkg_name.is_some() {
-            break;
         }
     }
 
-    let context_label = match (lifecycle, pkg_name) {
-        (Some(ev), Some(pkg)) => Some(format!("{ev}: {pkg}")),
-        (Some(ev), None) => Some(ev),
-        _ => None,
-    };
+    let context_label = crate::env_audit::extract_package_context(pairs);
     (context_label, env_keys)
 }
 

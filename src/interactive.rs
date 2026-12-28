@@ -339,6 +339,7 @@ mod tests {
                 pid: 1,
                 count: 1,
                 rule: Some("**/.env.*".to_string()),
+                ancestry: Vec::new(),
             },
             EvaluatedFinding {
                 kind: FindingKind::ExternalFileWrite,
@@ -349,6 +350,7 @@ mod tests {
                 pid: 1,
                 count: 1,
                 rule: None,
+                ancestry: Vec::new(),
             },
             EvaluatedFinding {
                 kind: FindingKind::OutboundNetwork,
@@ -359,6 +361,7 @@ mod tests {
                 pid: 1,
                 count: 1,
                 rule: None,
+                ancestry: Vec::new(),
             },
             EvaluatedFinding {
                 kind: FindingKind::OutboundNetwork,
@@ -369,6 +372,7 @@ mod tests {
                 pid: 1,
                 count: 1,
                 rule: None,
+                ancestry: Vec::new(),
             },
             EvaluatedFinding {
                 kind: FindingKind::OutboundNetwork,
@@ -379,6 +383,7 @@ mod tests {
                 pid: 1,
                 count: 1,
                 rule: None,
+                ancestry: Vec::new(),
             },
             EvaluatedFinding {
                 kind: FindingKind::SensitiveEnvAccess,
@@ -389,6 +394,7 @@ mod tests {
                 pid: 1,
                 count: 1,
                 rule: Some("env.sensitive_keys".to_string()),
+                ancestry: Vec::new(),
             },
         ];
 

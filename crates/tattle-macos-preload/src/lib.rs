@@ -88,6 +88,8 @@ mod macos {
             ppid: u32,
             executable: &'a str,
             argv: Vec<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            context_label: Option<String>,
         },
         FileRead {
             pid: u32,
@@ -900,6 +902,60 @@ mod macos {
         tattle_real_getenv(name)
     }
 
+    unsafe fn extract_envp_context(envp: *const *mut c_char) -> Option<String> {
+        if envp.is_null() {
+            return None;
+        }
+        let mut npm_ev: Option<String> = None;
+        let mut npm_pkg: Option<String> = None;
+        let mut cargo_pkg: Option<String> = None;
+        let mut has_out_dir = false;
+        let mut has_cargo = false;
+        let mut has_pip_build = false;
+
+        let mut i = 0usize;
+        while i < MAX_ENV_SCAN {
+            let ptr = *envp.add(i);
+            if ptr.is_null() {
+                break;
+            }
+            let entry = CStr::from_ptr(ptr).to_string_lossy();
+            if let Some((k, v)) = entry.split_once('=') {
+                if !v.is_empty() {
+                    match k {
+                        "npm_lifecycle_event" => npm_ev = Some(v.to_string()),
+                        "npm_package_name" => npm_pkg = Some(v.to_string()),
+                        "CARGO_PKG_NAME" => cargo_pkg = Some(v.to_string()),
+                        "OUT_DIR" => has_out_dir = true,
+                        "CARGO" => has_cargo = true,
+                        "PIP_BUILD_TRACKER" | "PEP517_BUILD_BACKEND" => has_pip_build = true,
+                        _ => {}
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        match (npm_ev, npm_pkg) {
+            (Some(ev), Some(pkg)) => return Some(format!("{ev}: {pkg}")),
+            (Some(ev), None) => return Some(ev),
+            (None, Some(pkg)) => return Some(pkg),
+            (None, None) => {}
+        }
+        if let Some(pkg) = cargo_pkg {
+            if has_out_dir {
+                return Some(format!("build.rs: {pkg}"));
+            }
+            if has_cargo {
+                return Some(format!("cargo: {pkg}"));
+            }
+        }
+        if has_pip_build {
+            return Some("pip-build".to_string());
+        }
+        None
+    }
+
     #[no_mangle]
     pub unsafe extern "C" fn tattle_hook_posix_spawn(
         pid: *mut pid_t,
@@ -922,11 +978,13 @@ mod macos {
         if ret == 0 && !pid.is_null() && !path.is_null() {
             let exec = CStr::from_ptr(path).to_string_lossy().into_owned();
             let args = collect_argv(argv);
+            let context_label = extract_envp_context(envp);
             emit_event(WireEvent::ProcessSpawn {
                 pid: *pid as u32,
                 ppid: libc::getpid() as u32,
                 executable: &exec,
                 argv: args,
+                context_label,
             });
         }
 
@@ -956,11 +1014,13 @@ mod macos {
         if ret == 0 && !pid.is_null() && !file.is_null() {
             let exec = CStr::from_ptr(file).to_string_lossy().into_owned();
             let args = collect_argv(argv);
+            let context_label = extract_envp_context(envp);
             emit_event(WireEvent::ProcessSpawn {
                 pid: *pid as u32,
                 ppid: libc::getpid() as u32,
                 executable: &exec,
                 argv: args,
+                context_label,
             });
         }
 
@@ -982,11 +1042,13 @@ mod macos {
         if !path.is_null() {
             let exec = CStr::from_ptr(path).to_string_lossy().into_owned();
             let args = collect_argv(argv);
+            let context_label = extract_envp_context(envp);
             emit_event(WireEvent::ProcessSpawn {
                 pid: libc::getpid() as u32,
                 ppid: libc::getppid() as u32,
                 executable: &exec,
                 argv: args,
+                context_label,
             });
         }
 

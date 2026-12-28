@@ -110,6 +110,8 @@ enum HookEvent {
         ppid: u32,
         executable: String,
         argv: Vec<String>,
+        #[serde(default)]
+        context_label: Option<String>,
     },
 }
 
@@ -138,7 +140,7 @@ impl TracerState {
             ppid,
             executable,
             argv,
-            ..
+            context_label,
         } = &event
         {
             let comm = Path::new(executable)
@@ -151,7 +153,7 @@ impl TracerState {
                 ppid: Some(*ppid),
                 comm,
                 argv: argv.clone(),
-                context_label: None,
+                context_label: context_label.clone(),
             });
         } else if let TraceEvent::DnsLookup {
             hostname,
@@ -599,13 +601,14 @@ fn convert_hook_event(raw: HookEvent, state: &Mutex<TracerState>) -> Option<(Tra
             ppid,
             executable,
             argv,
+            context_label,
         } => Some((
             TraceEvent::ProcessSpawn {
                 pid,
                 ppid,
                 executable: PathBuf::from(executable),
                 argv,
-                context_label: None,
+                context_label,
             },
             false,
         )),

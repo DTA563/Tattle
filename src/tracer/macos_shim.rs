@@ -42,6 +42,8 @@ enum WireEvent {
         executable: String,
         #[serde(default)]
         argv: Vec<String>,
+        #[serde(default)]
+        context_label: Option<String>,
     },
     FileRead {
         pid: u32,
@@ -196,12 +198,13 @@ impl Recorder {
                 ppid,
                 executable,
                 argv,
+                context_label,
             } => Some(TraceEvent::ProcessSpawn {
                 pid,
                 ppid,
                 executable: PathBuf::from(executable),
                 argv,
-                context_label: None,
+                context_label,
             }),
             WireEvent::FileRead {
                 pid,

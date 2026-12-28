@@ -130,6 +130,40 @@ pub struct TraceSummary {
     pub processes: BTreeMap<u32, ProcessInfo>,
 }
 
+impl TraceSummary {
+    /// Walk `ppid` links upward (max 16 hops, cycle-safe) and return the root-first
+    /// process display label chain for `pid`.
+    pub fn process_ancestry(&self, pid: u32) -> Vec<String> {
+        let mut chain = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut cur = Some(pid);
+
+        while let Some(id) = cur {
+            if chain.len() >= 16 || !seen.insert(id) {
+                break;
+            }
+            let Some(info) = self.processes.get(&id) else {
+                break;
+            };
+            chain.push(info.display_label());
+            cur = info.ppid.filter(|&p| p != 0 && p != id);
+        }
+
+        chain.reverse();
+        chain
+    }
+}
+
+/// Format a process ancestry chain (`npm -> sh -> node [postinstall: pkg]`) when multiple
+/// hops are available, otherwise return `process_label`.
+pub fn format_process_chain(process_label: &str, ancestry: &[String]) -> String {
+    if ancestry.len() > 1 {
+        ancestry.join(" -> ")
+    } else {
+        process_label.to_string()
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingKind {
@@ -157,6 +191,8 @@ pub struct EvaluatedFinding {
     pub pid: u32,
     pub count: usize,
     pub rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestry: Vec<String>,
 }
 
 #[cfg(test)]
@@ -216,6 +252,59 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<TraceEvent>(&serde_json::to_string(&env).unwrap()).unwrap(),
             env
+        );
+    }
+
+    #[test]
+    fn computes_cycle_safe_process_ancestry_chain() {
+        let mut processes = BTreeMap::new();
+        processes.insert(
+            1,
+            ProcessInfo {
+                pid: 1,
+                ppid: Some(2), // cycle back to child to verify loop guard
+                comm: "npm".to_string(),
+                argv: vec!["npm".to_string()],
+                context_label: None,
+            },
+        );
+        processes.insert(
+            2,
+            ProcessInfo {
+                pid: 2,
+                ppid: Some(1),
+                comm: "sh".to_string(),
+                argv: vec!["sh".to_string()],
+                context_label: None,
+            },
+        );
+        processes.insert(
+            3,
+            ProcessInfo {
+                pid: 3,
+                ppid: Some(2),
+                comm: "node".to_string(),
+                argv: vec!["node".to_string()],
+                context_label: Some("postinstall: evil-pkg".to_string()),
+            },
+        );
+        let summary = TraceSummary {
+            root_pid: 1,
+            command: vec!["npm".to_string()],
+            child_process_count: 2,
+            exit_code: 0,
+            events: Vec::new(),
+            processes,
+        };
+        let chain = summary.process_ancestry(3);
+        assert_eq!(chain, vec!["npm", "sh", "node [postinstall: evil-pkg]"]);
+        assert_eq!(
+            format_process_chain("node [postinstall: evil-pkg]", &chain),
+            "npm -> sh -> node [postinstall: evil-pkg]"
+        );
+        assert_eq!(
+            format_process_chain("node", &["node".to_string()]),
+            "node"
         );
     }
 }

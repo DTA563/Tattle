@@ -2,7 +2,7 @@ use std::io::IsTerminal;
 
 use owo_colors::OwoColorize;
 
-use crate::events::{Disposition, EvaluatedFinding, FindingKind, TraceSummary};
+use crate::events::{format_process_chain, Disposition, EvaluatedFinding, FindingKind, TraceSummary};
 
 const DIVIDER: &str =
     "───────────────────────────────────────────────────────────────────────────────";
@@ -89,10 +89,8 @@ pub fn render_terminal_report(
                 .as_deref()
                 .map(|d| format!(", {d}"))
                 .unwrap_or_default();
-            let line = format!(
-                "  • {}{}  (read by: {}{detail})",
-                f.target, count_suffix, f.process_label
-            );
+            let actor = format_process_chain(&f.process_label, &f.ancestry);
+            let line = format!("  • {}{}  (read by: {actor}{detail})", f.target, count_suffix);
             let tag = tag_label(f.disposition, opts.use_color);
             out.push_str(&format!("{line}  {tag}\n"));
         }
@@ -111,9 +109,17 @@ pub fn render_terminal_report(
                 .as_deref()
                 .map(|d| format!("  ({d})"))
                 .unwrap_or_default();
+            let by_suffix = if f.disposition == Disposition::Flagged
+                && (f.ancestry.len() > 1 || f.process_label.contains('['))
+            {
+                let actor = format_process_chain(&f.process_label, &f.ancestry);
+                format!("  (by: {actor})")
+            } else {
+                String::new()
+            };
             let tag = tag_label(f.disposition, opts.use_color);
             out.push_str(&format!(
-                "  • {}{}{detail}  {tag}\n",
+                "  • {}{}{detail}{by_suffix}  {tag}\n",
                 f.target, count_suffix
             ));
         }
@@ -127,10 +133,11 @@ pub fn render_terminal_report(
         ));
         for f in writes {
             let count_suffix = count_suffix(f.count);
+            let actor = format_process_chain(&f.process_label, &f.ancestry);
             let tag = tag_label(f.disposition, opts.use_color);
             out.push_str(&format!(
-                "  • {}{}  (written by: {})  {tag}\n",
-                f.target, count_suffix, f.process_label
+                "  • {}{}  (written by: {actor})  {tag}\n",
+                f.target, count_suffix
             ));
         }
         out.push('\n');
@@ -143,10 +150,11 @@ pub fn render_terminal_report(
         ));
         for f in deletes {
             let count_suffix = count_suffix(f.count);
+            let actor = format_process_chain(&f.process_label, &f.ancestry);
             let tag = tag_label(f.disposition, opts.use_color);
             out.push_str(&format!(
-                "  • {}{}  (deleted by: {})  {tag}\n",
-                f.target, count_suffix, f.process_label
+                "  • {}{}  (deleted by: {actor})  {tag}\n",
+                f.target, count_suffix
             ));
         }
         out.push('\n');
@@ -159,10 +167,11 @@ pub fn render_terminal_report(
         ));
         for f in env_access {
             let count_suffix = count_suffix(f.count);
+            let actor = format_process_chain(&f.process_label, &f.ancestry);
             let tag = tag_label(f.disposition, opts.use_color);
             out.push_str(&format!(
-                "  • {}{}  (accessed by: {})  {tag}\n",
-                f.target, count_suffix, f.process_label
+                "  • {}{}  (accessed by: {actor})  {tag}\n",
+                f.target, count_suffix
             ));
         }
         out.push('\n');

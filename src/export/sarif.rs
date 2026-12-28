@@ -146,36 +146,34 @@ fn default_rules() -> Vec<SarifRule> {
 }
 
 fn build_message(finding: &EvaluatedFinding) -> String {
+    let actor = crate::events::format_process_chain(&finding.process_label, &finding.ancestry);
     let base = match finding.kind {
         FindingKind::SensitiveFileRead => {
-            format!(
-                "Sensitive file read `{}` by `{}`",
-                finding.target, finding.process_label
-            )
+            format!("Sensitive file read `{}` by `{actor}`", finding.target)
         }
         FindingKind::OutboundNetwork => {
             let host = finding.detail.as_deref().unwrap_or("unknown host");
             format!(
-                "Unexpected outbound connection to `{}` ({host}) by `{}`",
-                finding.target, finding.process_label
+                "Unexpected outbound connection to `{}` ({host}) by `{actor}`",
+                finding.target
             )
         }
         FindingKind::ExternalFileWrite => {
             format!(
-                "File written outside workspace `{}` by `{}`",
-                finding.target, finding.process_label
+                "File written outside workspace `{}` by `{actor}`",
+                finding.target
             )
         }
         FindingKind::ExternalFileDelete => {
             format!(
-                "File deleted outside workspace `{}` by `{}`",
-                finding.target, finding.process_label
+                "File deleted outside workspace `{}` by `{actor}`",
+                finding.target
             )
         }
         FindingKind::SensitiveEnvAccess => {
             format!(
-                "Sensitive environment variable `{}` accessed by `{}`",
-                finding.target, finding.process_label
+                "Sensitive environment variable `{}` accessed by `{actor}`",
+                finding.target
             )
         }
     };

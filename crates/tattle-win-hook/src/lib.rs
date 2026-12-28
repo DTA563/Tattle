@@ -120,6 +120,8 @@ mod windows_hook {
             ppid: u32,
             executable: &'a str,
             argv: &'a [String],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            context_label: Option<&'a str>,
         },
     }
 
@@ -1335,6 +1337,31 @@ mod windows_hook {
         args
     }
 
+    unsafe fn detect_package_context() -> Option<String> {
+        let npm_ev = read_env_raw("npm_lifecycle_event").filter(|s| !s.is_empty());
+        let npm_pkg = read_env_raw("npm_package_name").filter(|s| !s.is_empty());
+        match (npm_ev, npm_pkg) {
+            (Some(ev), Some(pkg)) => return Some(format!("{ev}: {pkg}")),
+            (Some(ev), None) => return Some(ev),
+            (None, Some(pkg)) => return Some(pkg),
+            (None, None) => {}
+        }
+        if let Some(pkg) = read_env_raw("CARGO_PKG_NAME").filter(|s| !s.is_empty()) {
+            if read_env_raw("OUT_DIR").is_some_and(|s| !s.is_empty()) {
+                return Some(format!("build.rs: {pkg}"));
+            }
+            if read_env_raw("CARGO").is_some_and(|s| !s.is_empty()) {
+                return Some(format!("cargo: {pkg}"));
+            }
+        }
+        if read_env_raw("PIP_BUILD_TRACKER").is_some_and(|s| !s.is_empty())
+            || read_env_raw("PEP517_BUILD_BACKEND").is_some_and(|s| !s.is_empty())
+        {
+            return Some("pip-build".to_string());
+        }
+        None
+    }
+
     unsafe fn emit_process_spawn(
         child_pid: u32,
         app_name: Option<String>,
@@ -1348,12 +1375,14 @@ mod windows_hook {
             .filter(|s| !s.is_empty())
             .or_else(|| argv.first().cloned())
             .unwrap_or_default();
+        let context_label = detect_package_context();
         send_event(
             &HookEvent::ProcessSpawn {
                 pid: child_pid,
                 ppid: GetCurrentProcessId(),
                 executable: &executable,
                 argv: &argv,
+                context_label: context_label.as_deref(),
             },
             false,
         );

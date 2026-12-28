@@ -205,6 +205,7 @@ mod tests {
             pid: 10,
             count: 1,
             rule: Some("**/.env".to_string()),
+            ancestry: Vec::new(),
         };
         let f2 = EvaluatedFinding {
             pid: 11,
