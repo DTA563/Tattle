@@ -14,7 +14,7 @@ use nix::sys::uio::{process_vm_readv, RemoteIoVec};
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 
-use crate::dns::{load_system_resolvers, DnsCache};
+use crate::dns::{load_system_resolvers, parse_tls_client_hello_sni, DnsCache};
 use crate::env_audit::is_internal_tattle_key;
 use crate::events::{
     EnvAccessSource, NetProto, ProcessInfo, RecordedEvent, TraceEvent, TraceSummary,
@@ -31,6 +31,8 @@ const MAX_ENV_SCAN: usize = 512;
 const MAX_ENV_BYTES: usize = 1024;
 const MAX_DNS_PACKET_BYTES: usize = 4096;
 const MAX_VARLINK_BYTES: usize = 16384;
+const MAX_TLS_SNI_BYTES: usize = 512;
+const MAX_TRACKED_TCP_FDS: usize = 4096;
 const DNS_PORT: u16 = 53;
 const ENV_PRELOAD_LIB_NAME: &str = "libtattle_linux_env_preload.so";
 const VARLINK_RESOLVE_MARKER: &str = "io.systemd.Resolve";
@@ -324,6 +326,7 @@ struct DnsTracker {
     resolvers: HashSet<IpAddr>,
     dns_fds: HashSet<(u32, i32)>,
     varlink_fds: HashSet<(u32, i32)>,
+    tcp_fds: HashMap<(u32, i32), IpAddr>,
     enabled: bool,
 }
 
@@ -342,7 +345,35 @@ impl DnsTracker {
             },
             dns_fds: HashSet::new(),
             varlink_fds: HashSet::new(),
+            tcp_fds: HashMap::new(),
             enabled,
+        }
+    }
+
+    fn track_tcp_fd(&mut self, tgid: u32, fd: i32, ip: IpAddr) {
+        if self.enabled && self.tcp_fds.len() < MAX_TRACKED_TCP_FDS {
+            self.tcp_fds.insert((tgid, fd), ip);
+        }
+    }
+
+    fn inspect_tls_sni<F>(&mut self, tgid: u32, fd: i32, payload: &[u8], record: &mut F)
+    where
+        F: FnMut(TraceEvent),
+    {
+        if !self.enabled {
+            return;
+        }
+        // One-shot per TCP socket so bulk writes incur zero extra tracee memory reads.
+        let Some(ip) = self.tcp_fds.remove(&(tgid, fd)) else {
+            return;
+        };
+        if let Some(host) = parse_tls_client_hello_sni(payload) {
+            self.cache.insert_preferred(ip, host.clone());
+            record(TraceEvent::DnsLookup {
+                pid: tgid,
+                hostname: host,
+                resolved_ips: vec![ip],
+            });
         }
     }
 
@@ -1381,6 +1412,9 @@ where
                 if port == DNS_PORT && dns.enabled {
                     dns.dns_fds.insert((state.tgid, fd));
                 }
+                if port != 0 && port != DNS_PORT && dns.enabled {
+                    dns.track_tcp_fd(state.tgid, fd, ip);
+                }
                 if port != 0 && !dns.is_system_dns_endpoint(&ip, port) {
                     let hostname = dns.cache.lookup(&ip).map(str::to_string);
                     let candidate = TraceEvent::NetConnect {
@@ -1410,6 +1444,15 @@ where
                 if let Some((_ip, DNS_PORT)) = read_sockaddr_ip_port(pid, dest_ptr, dest_len) {
                     dns.dns_fds.insert((state.tgid, fd));
                 }
+                if dns.tcp_fds.contains_key(&(state.tgid, fd)) {
+                    let buf_ptr = regs.arg(1) as usize;
+                    let len = (regs.arg(2) as usize).min(MAX_TLS_SNI_BYTES);
+                    if len >= 43 {
+                        if let Some(payload) = read_tracee_bytes(pid, buf_ptr, len) {
+                            dns.inspect_tls_sni(state.tgid, fd, &payload, record);
+                        }
+                    }
+                }
             }
         }
         libc::SYS_sendmsg => {
@@ -1418,6 +1461,27 @@ where
                 let msghdr_ptr = regs.arg(1) as usize;
                 if msghdr_targets_dns_port(pid, msghdr_ptr) {
                     dns.dns_fds.insert((state.tgid, fd));
+                }
+                if dns.tcp_fds.contains_key(&(state.tgid, fd)) {
+                    if let Some(payload) =
+                        read_msghdr_first_iov(pid, msghdr_ptr, MAX_TLS_SNI_BYTES, MAX_TLS_SNI_BYTES)
+                    {
+                        dns.inspect_tls_sni(state.tgid, fd, &payload, record);
+                    }
+                }
+            }
+        }
+        libc::SYS_write => {
+            if dns.enabled {
+                let fd = regs.arg(0) as i32;
+                if dns.tcp_fds.contains_key(&(state.tgid, fd)) {
+                    let buf_ptr = regs.arg(1) as usize;
+                    let len = (regs.arg(2) as usize).min(MAX_TLS_SNI_BYTES);
+                    if len >= 43 {
+                        if let Some(payload) = read_tracee_bytes(pid, buf_ptr, len) {
+                            dns.inspect_tls_sni(state.tgid, fd, &payload, record);
+                        }
+                    }
                 }
             }
         }
@@ -1482,6 +1546,7 @@ where
                 let fd = regs.arg(0) as i32;
                 if dns.dns_fds.contains(&(state.tgid, fd))
                     || dns.varlink_fds.contains(&(state.tgid, fd))
+                    || dns.tcp_fds.contains_key(&(state.tgid, fd))
                 {
                     state.pending = Some(PendingSyscall::Close { fd });
                 }
@@ -1619,6 +1684,7 @@ fn handle_syscall_exit<F>(
             if ret == 0 {
                 dns.dns_fds.remove(&(state.tgid, fd));
                 dns.varlink_fds.remove(&(state.tgid, fd));
+                dns.tcp_fds.remove(&(state.tgid, fd));
             }
         }
         PendingSyscall::RecvBuf {

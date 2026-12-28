@@ -60,6 +60,8 @@ mod windows_hook {
 
     static PIPE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     static DNS_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    static CONNECTED_SOCKETS: OnceLock<Mutex<HashMap<usize, String>>> = OnceLock::new();
+    static CONNECTED_SOCKET_COUNT: AtomicUsize = AtomicUsize::new(0);
 
     fn pipe_lock() -> &'static Mutex<()> {
         PIPE_LOCK.get_or_init(|| Mutex::new(()))
@@ -67,6 +69,10 @@ mod windows_hook {
 
     fn dns_cache() -> &'static Mutex<HashMap<String, String>> {
         DNS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn connected_sockets() -> &'static Mutex<HashMap<usize, String>> {
+        CONNECTED_SOCKETS.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
     #[derive(Serialize)]
@@ -177,6 +183,16 @@ mod windows_hook {
         *const c_void,
         *const c_void,
     ) -> c_int;
+    type FnSend = unsafe extern "system" fn(SOCKET, *const u8, c_int, c_int) -> c_int;
+    type FnWsaSend = unsafe extern "system" fn(
+        SOCKET,
+        *const WSABUF,
+        u32,
+        *mut u32,
+        u32,
+        *mut c_void,
+        *const c_void,
+    ) -> c_int;
     type FnGetAddrInfo =
         unsafe extern "system" fn(PCSTR, PCSTR, *const ADDRINFOA, *mut *mut ADDRINFOA) -> c_int;
     type FnGetAddrInfoW =
@@ -215,6 +231,10 @@ mod windows_hook {
             hook_connect: hook_connect as *const () as usize,
             real_wsa_connect: AtomicUsize::new(0),
             hook_wsa_connect: hook_wsa_connect as *const () as usize,
+            real_send: AtomicUsize::new(0),
+            hook_send: hook_send as *const () as usize,
+            real_wsa_send: AtomicUsize::new(0),
+            hook_wsa_send: hook_wsa_send as *const () as usize,
             real_getaddrinfo: AtomicUsize::new(0),
             hook_getaddrinfo: hook_getaddrinfo as *const () as usize,
             real_get_addr_info_w: AtomicUsize::new(0),
@@ -707,6 +727,16 @@ mod windows_hook {
 
         let ret = call_real();
         let saved_err = GetLastError();
+        if proto == "tcp" && port != 0 && port != 53 {
+            if let Ok(mut map) = connected_sockets().lock() {
+                if map.len() < 2048 {
+                    let prev = map.insert(s, ip_str.clone());
+                    if prev.is_none() {
+                        CONNECTED_SOCKET_COUNT.fetch_add(1, Ordering::Release);
+                    }
+                }
+            }
+        }
         send_event(
             &HookEvent::NetConnect {
                 pid,
@@ -720,6 +750,168 @@ mod windows_hook {
         );
         SetLastError(saved_err);
         ret
+    }
+
+    fn parse_tls_client_hello_sni(buf: &[u8]) -> Option<String> {
+        if buf.len() < 43 || buf[0] != 0x16 || buf[1] != 0x03 || buf[2] > 0x04 {
+            return None;
+        }
+        let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+        let record_end = buf.len().min(5usize.checked_add(record_len)?);
+        if record_end < 10 || buf[5] != 0x01 {
+            return None;
+        }
+        let hs_len = ((buf[6] as usize) << 16) | ((buf[7] as usize) << 8) | (buf[8] as usize);
+        let body_end = record_end.min(9usize.checked_add(hs_len)?);
+        let mut pos = 9usize.checked_add(34)?;
+        if pos >= body_end {
+            return None;
+        }
+        let session_id_len = buf[pos] as usize;
+        pos = pos.checked_add(1 + session_id_len)?;
+        if pos + 2 > body_end {
+            return None;
+        }
+        let cipher_len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+        pos = pos.checked_add(2 + cipher_len)?;
+        if pos + 1 > body_end {
+            return None;
+        }
+        let comp_len = buf[pos] as usize;
+        pos = pos.checked_add(1 + comp_len)?;
+        if pos + 2 > body_end {
+            return None;
+        }
+        let ext_total = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+        pos += 2;
+        let ext_end = body_end.min(pos.checked_add(ext_total)?);
+        while pos + 4 <= ext_end {
+            let ext_type = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+            let ext_len = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
+            pos += 4;
+            let this_ext_end = pos.checked_add(ext_len)?;
+            if this_ext_end > ext_end && ext_type != 0x0000 {
+                break;
+            }
+            let avail_end = this_ext_end.min(ext_end);
+            if ext_type == 0x0000 {
+                if pos + 2 > avail_end {
+                    return None;
+                }
+                let list_len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+                pos += 2;
+                let list_end = avail_end.min(pos.checked_add(list_len)?);
+                while pos + 3 <= list_end {
+                    let name_type = buf[pos];
+                    let name_len = u16::from_be_bytes([buf[pos + 1], buf[pos + 2]]) as usize;
+                    pos += 3;
+                    let name_end = pos.checked_add(name_len)?;
+                    if name_end > list_end {
+                        return None;
+                    }
+                    if name_type == 0x00 {
+                        let raw = std::str::from_utf8(&buf[pos..name_end]).ok()?;
+                        let host = raw.trim_end_matches('.').to_ascii_lowercase();
+                        if !host.is_empty()
+                            && host.len() <= 253
+                            && host.parse::<IpAddr>().is_err()
+                            && !host.starts_with('.')
+                            && !host.contains("..")
+                            && host.bytes().all(|b| {
+                                b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'
+                            })
+                        {
+                            return Some(host);
+                        }
+                        return None;
+                    }
+                    pos = name_end;
+                }
+                return None;
+            }
+            pos = this_ext_end;
+        }
+        None
+    }
+
+    unsafe fn inspect_outgoing_tls_sni(s: SOCKET, buf: *const u8, len: usize) {
+        if CONNECTED_SOCKET_COUNT.load(Ordering::Acquire) == 0 || buf.is_null() || len < 43 {
+            return;
+        }
+        let ip_opt = connected_sockets().lock().ok().and_then(|mut map| {
+            let removed = map.remove(&s);
+            if removed.is_some() {
+                CONNECTED_SOCKET_COUNT.fetch_sub(1, Ordering::Release);
+            }
+            removed
+        });
+        let Some(ip_str) = ip_opt else {
+            return;
+        };
+        let slice = std::slice::from_raw_parts(buf, len.min(512));
+        if let Some(sni) = parse_tls_client_hello_sni(slice) {
+            if let Ok(mut cache) = dns_cache().lock() {
+                cache.insert(ip_str.clone(), sni.clone());
+            }
+            send_event(
+                &HookEvent::DnsLookup {
+                    pid: GetCurrentProcessId(),
+                    hostname: &sni,
+                    resolved_ips: &[ip_str],
+                },
+                false,
+            );
+        }
+    }
+
+    unsafe extern "system" fn hook_send(
+        s: SOCKET,
+        buf: *const u8,
+        len: c_int,
+        flags: c_int,
+    ) -> c_int {
+        let real_addr = hook_targets().real_send.load(Ordering::Acquire);
+        let real_fn: FnSend = std::mem::transmute(real_addr);
+        if let Some(_guard) = ReentrancyGuard::enter() {
+            let saved_err = GetLastError();
+            if len > 0 {
+                inspect_outgoing_tls_sni(s, buf, len as usize);
+            }
+            SetLastError(saved_err);
+        }
+        real_fn(s, buf, len, flags)
+    }
+
+    unsafe extern "system" fn hook_wsa_send(
+        s: SOCKET,
+        lp_buffers: *const WSABUF,
+        dw_buffer_count: u32,
+        lp_number_of_bytes_sent: *mut u32,
+        dw_flags: u32,
+        lp_overlapped: *mut c_void,
+        lp_completion_routine: *const c_void,
+    ) -> c_int {
+        let real_addr = hook_targets().real_wsa_send.load(Ordering::Acquire);
+        let real_fn: FnWsaSend = std::mem::transmute(real_addr);
+        if let Some(_guard) = ReentrancyGuard::enter() {
+            let saved_err = GetLastError();
+            if !lp_buffers.is_null() && dw_buffer_count > 0 {
+                let first = &*lp_buffers;
+                if first.len > 0 && !first.buf.is_null() {
+                    inspect_outgoing_tls_sni(s, first.buf as *const u8, first.len as usize);
+                }
+            }
+            SetLastError(saved_err);
+        }
+        real_fn(
+            s,
+            lp_buffers,
+            dw_buffer_count,
+            lp_number_of_bytes_sent,
+            dw_flags,
+            lp_overlapped,
+            lp_completion_routine,
+        )
     }
 
     unsafe extern "system" fn hook_connect(

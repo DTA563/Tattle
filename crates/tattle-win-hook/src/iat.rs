@@ -78,6 +78,10 @@ pub struct HookTargets {
     pub hook_connect: usize,
     pub real_wsa_connect: AtomicUsize,
     pub hook_wsa_connect: usize,
+    pub real_send: AtomicUsize,
+    pub hook_send: usize,
+    pub real_wsa_send: AtomicUsize,
+    pub hook_wsa_send: usize,
     pub real_getaddrinfo: AtomicUsize,
     pub hook_getaddrinfo: usize,
     pub real_get_addr_info_w: AtomicUsize,
@@ -142,6 +146,8 @@ pub unsafe fn resolve_real_functions(targets: &HookTargets) {
     if !ws2.is_null() {
         resolve_symbol(ws2, b"connect\0", &targets.real_connect);
         resolve_symbol(ws2, b"WSAConnect\0", &targets.real_wsa_connect);
+        resolve_symbol(ws2, b"send\0", &targets.real_send);
+        resolve_symbol(ws2, b"WSASend\0", &targets.real_wsa_send);
         resolve_symbol(ws2, b"getaddrinfo\0", &targets.real_getaddrinfo);
         resolve_symbol(ws2, b"GetAddrInfoW\0", &targets.real_get_addr_info_w);
         resolve_symbol(ws2, b"getsockopt\0", &targets.real_getsockopt);
@@ -249,6 +255,8 @@ fn match_by_name<'a>(
         ImportDll::Ws2_32 => match func_name {
             "connect" => Some((targets.hook_connect, &targets.real_connect)),
             "WSAConnect" => Some((targets.hook_wsa_connect, &targets.real_wsa_connect)),
+            "send" => Some((targets.hook_send, &targets.real_send)),
+            "WSASend" => Some((targets.hook_wsa_send, &targets.real_wsa_send)),
             "getaddrinfo" => Some((targets.hook_getaddrinfo, &targets.real_getaddrinfo)),
             "GetAddrInfoW" => Some((targets.hook_get_addr_info_w, &targets.real_get_addr_info_w)),
             _ => None,
@@ -268,6 +276,8 @@ fn match_by_addr(
         ImportDll::Ws2_32 => &[
             (targets.hook_connect, &targets.real_connect),
             (targets.hook_wsa_connect, &targets.real_wsa_connect),
+            (targets.hook_send, &targets.real_send),
+            (targets.hook_wsa_send, &targets.real_wsa_send),
             (targets.hook_getaddrinfo, &targets.real_getaddrinfo),
             (targets.hook_get_addr_info_w, &targets.real_get_addr_info_w),
         ],

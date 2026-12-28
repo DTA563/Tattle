@@ -642,10 +642,20 @@ impl Tracer for MacOsShimTracer {
         let _ = UnixStream::connect(&socket_dir.sock_path);
         let _ = accept_thread.join();
 
-        let rec = match recorder.lock() {
+        let mut rec = match recorder.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
+        let mut events = std::mem::take(&mut rec.events);
+        for recorded in &mut events {
+            if let TraceEvent::NetConnect { ip, hostname, .. } = &mut recorded.event {
+                if hostname.is_none() {
+                    if let Some(resolved) = rec.dns_cache.lookup(ip) {
+                        *hostname = Some(resolved.to_string());
+                    }
+                }
+            }
+        }
         let child_process_count = rec.processes.len().saturating_sub(1);
 
         Ok(TraceSummary {
@@ -653,8 +663,8 @@ impl Tracer for MacOsShimTracer {
             command: config.command.clone(),
             child_process_count,
             exit_code,
-            events: rec.events.clone(),
-            processes: rec.processes.clone(),
+            events,
+            processes: std::mem::take(&mut rec.processes),
         })
     }
 }

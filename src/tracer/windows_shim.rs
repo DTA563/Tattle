@@ -917,6 +917,18 @@ impl Tracer for WindowsShimTracer {
             signal: None,
         });
 
+        // Retroactively enrich NetConnect events with hostnames learned via DNS/SNI.
+        let mut events = std::mem::take(&mut guard.events);
+        for recorded in &mut events {
+            if let TraceEvent::NetConnect { ip, hostname, .. } = &mut recorded.event {
+                if hostname.is_none() {
+                    if let Some(resolved) = guard.dns_cache.lookup(ip) {
+                        *hostname = Some(resolved.to_string());
+                    }
+                }
+            }
+        }
+
         let child_process_count = guard
             .processes
             .keys()
@@ -927,7 +939,7 @@ impl Tracer for WindowsShimTracer {
             command: config.command.clone(),
             child_process_count,
             exit_code,
-            events: std::mem::take(&mut guard.events),
+            events,
             processes: std::mem::take(&mut guard.processes),
         })
     }
