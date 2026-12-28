@@ -238,9 +238,10 @@ mod tests {
 
         assert!(locate_companion_lib_from(&link, "libtattle_test.so").is_none());
         let canon = std::fs::canonicalize(&link).expect("canonicalize");
+        let expected_lib = std::fs::canonicalize(&real_lib).expect("canonicalize lib");
         assert_eq!(
             locate_companion_lib_from(&canon, "libtattle_test.so").as_deref(),
-            Some(real_lib.as_path())
+            Some(expected_lib.as_path())
         );
     }
 }
