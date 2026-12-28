@@ -3,8 +3,11 @@ use std::process::ExitCode;
 use anyhow::{bail, Result};
 use clap::Parser;
 use tattle::baseline::Baseline;
-use tattle::cli::{Cli, Commands, InitArgs, RunArgs};
-use tattle::export::{json::write_json_report, sarif::write_sarif_report};
+use tattle::cli::{Cli, Commands, InitArgs, OutputFormat, RunArgs};
+use tattle::export::{
+    json::{render_json_report, write_json_report},
+    sarif::{render_sarif_report, write_sarif_report},
+};
 use tattle::interactive::InteractiveGate;
 use tattle::policy::Policy;
 use tattle::presets::{detect_presets, render_init_toml};
@@ -118,12 +121,28 @@ fn run_command(args: RunArgs) -> Result<i32> {
         summary.exit_code
     };
 
-    let report = render_terminal_report(
-        &summary,
-        &findings,
-        &ReportOptions::for_terminal(args.strict, final_exit).with_baselined(baselined_count),
-    );
-    print!("{report}");
+    match args.format {
+        OutputFormat::Text => {
+            if !args.quiet {
+                let report = render_terminal_report(
+                    &summary,
+                    &findings,
+                    &ReportOptions::for_terminal(args.strict, final_exit)
+                        .with_baselined(baselined_count),
+                );
+                print!("{report}");
+            }
+        }
+        OutputFormat::Json => {
+            let json =
+                render_json_report(&summary, &findings, &cwd, args.strict, flagged, final_exit)?;
+            println!("{json}");
+        }
+        OutputFormat::Sarif => {
+            let sarif = render_sarif_report(&findings)?;
+            println!("{sarif}");
+        }
+    }
 
     if let Some(json_path) = &args.json_out {
         write_json_report(

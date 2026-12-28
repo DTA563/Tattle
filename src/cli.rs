@@ -1,8 +1,15 @@
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::presets::PolicyPreset;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OutputFormat {
+    Text,
+    Json,
+    Sarif,
+}
 
 #[derive(Parser, Debug, PartialEq, Eq)]
 #[command(
@@ -56,6 +63,14 @@ pub struct RunArgs {
     #[arg(long)]
     pub save_baseline: Option<PathBuf>,
 
+    /// Output format written to stdout (text, json, sarif).
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    pub format: OutputFormat,
+
+    /// Suppress text report output on stdout (useful with --json-out or --sarif-out).
+    #[arg(long, short = 'q')]
+    pub quiet: bool,
+
     /// Exit with status code 1 if any flagged event is detected.
     #[arg(long)]
     pub strict: bool,
@@ -106,6 +121,9 @@ mod tests {
             "base.json",
             "--save-baseline",
             "new-base.json",
+            "--format",
+            "json",
+            "--quiet",
             "--strict",
             "--json-out",
             "trace.json",
@@ -124,6 +142,8 @@ mod tests {
         assert_eq!(args.presets, vec![PolicyPreset::Npm]);
         assert_eq!(args.baseline, Some(PathBuf::from("base.json")));
         assert_eq!(args.save_baseline, Some(PathBuf::from("new-base.json")));
+        assert_eq!(args.format, OutputFormat::Json);
+        assert!(args.quiet);
         assert!(args.strict);
         assert_eq!(args.json_out, Some(PathBuf::from("trace.json")));
         assert_eq!(args.sarif_out, Some(PathBuf::from("results.sarif")));
