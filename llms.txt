@@ -1,0 +1,81 @@
+# Tattle
+
+> Lightweight, zero-daemon CLI that traces package installs and untrusted scripts at the OS level to catch secret file reads, external writes, sensitive environment variable access, and unexpected outbound connections.
+
+Binary: `tattle` | License: `MIT` | Version: `0.6.0`
+Repository: https://github.com/DTA563/Tattle
+Releases: https://github.com/DTA563/Tattle/releases
+Homebrew: `brew tap DTA563/tap && brew install tattle`
+Scoop: `scoop bucket add dta563 https://github.com/DTA563/scoop-bucket; scoop install dta563/tattle`
+Unix installer: `curl -fsSL https://raw.githubusercontent.com/DTA563/Tattle/main/scripts/install.sh | sh`
+Windows installer: `irm https://raw.githubusercontent.com/DTA563/Tattle/main/scripts/install.ps1 | iex`
+Cargo binstall: `cargo binstall tattle`
+GitHub Action: `uses: DTA563/Tattle@v0.6.0`
+
+## Security & Trust Guarantees
+
+- Zero telemetry, zero analytics, and zero outbound HTTP/network client dependencies (enforced in CI via `deny.toml` / `cargo-deny`).
+- Every release ships `SHA256SUMS.txt`, a CycloneDX SBOM (`tattle-sbom.cdx.json`), and SLSA build provenance (`gh attestation verify <archive> --repo DTA563/Tattle`).
+- Keep `tattle` alongside its companion native library (`libtattle_linux_env_preload.so`, `libtattle_macos_preload.dylib`, or `tattle_win_hook.dll`).
+- Runtime monitor, not a standalone malware sandbox: run known-hostile code inside containers or VMs.
+
+## CLI Commands & Flags
+
+### `tattle run [OPTIONS] -- <CMD>...`
+
+- `--policy <path>`: explicit `.tattle.toml` path (auto-discovers `./.tattle.toml` when omitted).
+- `--preset <npm|pip|cargo|uv|go>`: repeatable built-in ecosystem preset layered onto policy.
+- `--format <text|json|sarif>`: stdout output format (default `text`). Use `--format json` for silent commands, or `--quiet --json-out trace.json` if the child prints to stdout.
+- `-q, --quiet`: suppress text stdout (useful with `--json-out` or `--sarif-out`).
+- `--strict`: exit with code `1` when any flagged event is detected.
+- `--baseline <path>`: suppress known-good flagged findings matching a saved baseline JSON.
+- `--save-baseline <path>`: write current flagged findings to a portable baseline JSON file.
+- `--json-out <path>`: write JSON trace report (schema `1.0`) to file.
+- `--sarif-out <path>`: write SARIF v2.1.0 report (`TATTLE001` through `TATTLE005`) to file.
+- `--audit-env`: record sensitive env exposure (`execve` envp and runtime `getenv` / `GetEnvironmentVariable` calls).
+- `--scrub-env`: strip sensitive env vars matching policy before launching the child.
+- `--interactive`: synchronous allow/deny gating (`EACCES` / `ECONNREFUSED`) with `.tattle.toml` persistence.
+- `--backend <ptrace|win-shim|etw|macos-shim|fs-usage>`: optional backend override.
+
+### `tattle init [OPTIONS]`
+
+- `--preset <npm|pip|cargo|uv|go>`: repeatable; when omitted, auto-detects manifests (`package.json`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, `pyproject.toml`, `requirements.txt`, `Pipfile`, `Cargo.toml`, `go.mod`).
+- `--output <path>`: output path (default `.tattle.toml`).
+- `--force`: overwrite an existing output file.
+
+## Exit Codes
+
+- `0`: clean (or child exit `0` when `--strict` is off).
+- `1`: flagged events detected under `--strict`, or traced child exited `1`.
+- `2`: CLI argument, policy TOML, or tracer error.
+
+## Policy Schema (`.tattle.toml`)
+
+- `[workspace]`: `allow_write_inside_cwd` (bool, true), `allow_temp_dir` (bool, true), `allowed_write_paths` (glob array).
+- `[sensitive_paths]`: `deny_read` (glob array, defaults include `**/.env`, `**/.env.*`, `~/.ssh/**`, `~/.aws/**`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`), `allow_read` (glob array, overrides `deny_read`, defaults include `**/.env.example`, `**/.env.sample`, `**/.env.template`).
+- `[network]`: `allowed_hosts` (exact or `*.domain` array), `allowed_cidrs` (CIDR array), `allow_loopback` (bool, false).
+- `[processes]`: `ignore_executables` (glob array).
+- `[env]`: `sensitive_keys` (case-insensitive glob array), `allow_inherit` (case-insensitive glob array).
+
+## JSON Output (`schema_version: "1.0"`)
+
+Top-level fields: `schema_version`, `tattle_version`, `command`, `cwd`, `root_pid`, `child_process_count`, `exit_code`, `strict_mode`, `flagged_count`, `findings[]`, `processes{}`, `events[]`.
+
+Each finding has: `kind` (`sensitive_file_read` | `outbound_network` | `external_file_write` | `external_file_delete` | `sensitive_env_access`), `disposition` (`allowed` | `flagged`), `target`, `detail`, `process_label`, `pid`, `count`, `rule`, `ancestry[]`.
+
+## Baseline Format (`schema_version: "1.0"`)
+
+Portable JSON set of `{ kind, target, host? }`: file paths normalize relative to CWD (`./`) and home (`~/`), and outbound network entries with a known hostname key by `hostname:port` to survive CDN IP rotation.
+
+## Platform Notes
+
+- **Linux (`x86_64`, `aarch64`):** unprivileged `ptrace` with classic BPF `SECCOMP_RET_TRACE` fast-path (`1.36x` overhead vs `2.71x` classic `ptrace`). Set `TATTLE_NO_SECCOMP=1` to disable seccomp-bpf and enable TLS SNI inspection on `write` syscalls. Tracks RFC 1035 DNS (port 53), `systemd-resolved` varlink JSON (`/run/systemd/resolve/io.systemd.Resolve`), and TLS ClientHello SNI (`sendto`/`sendmsg`).
+- **Windows (`x64`):** unprivileged PE IAT hooking DLL (`tattle_win_hook.dll`) tracking files, processes, `getaddrinfo`, `GetEnvironmentVariable*`, and TLS ClientHello SNI on `send`/`WSASend`. Optional `--backend etw` requires Admin.
+- **macOS (`arm64`):** non-root Mach-O `__DATA,__interpose` dylib (`libtattle_macos_preload.dylib`). SIP strips `DYLD_INSERT_LIBRARIES` from Apple system binaries under `/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, `/System`; Homebrew `node`, `python3`, and `cargo` trace normally. Optional `--backend fs-usage` requires root.
+
+## Key Links
+
+- [README.md](https://github.com/DTA563/Tattle/blob/main/README.md)
+- [SECURITY.md](https://github.com/DTA563/Tattle/blob/main/SECURITY.md)
+- [Agent Skill (SKILL.md)](https://github.com/DTA563/Tattle/blob/main/skills/tattle/SKILL.md)
+- [Example Policy](https://github.com/DTA563/Tattle/blob/main/.tattle.toml.example)

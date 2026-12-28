@@ -1,0 +1,20 @@
+{
+  "name": "tattle",
+  "displayName": "Tattle",
+  "version": "0.6.0",
+  "description": "Trace package installs and untrusted scripts with Tattle to catch secret file reads, external writes, env leaks, and unexpected outbound connections.",
+  "author": {
+    "name": "Abe David",
+    "url": "https://github.com/DTA563"
+  },
+  "homepage": "https://github.com/DTA563/Tattle",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DTA563/Tattle"
+  },
+  "suggestedPrompts": [
+    "Audit npm install in this repo with Tattle and summarize any flagged files or hosts",
+    "Scaffold a .tattle.toml policy with tattle init and save a behavior baseline",
+    "Run this setup script under Tattle with --audit-env and --format json"
+  ]
+}
