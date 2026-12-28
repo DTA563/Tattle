@@ -120,3 +120,106 @@ jobs:
           else
             gh release create "${TAG}" artifacts/* --title "Tattle ${TAG}" --notes "${NOTES}"
           fi
+
+  update-package-managers:
+    name: Update Homebrew Tap & Scoop Bucket
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Sync Homebrew tap and Scoop bucket
+        env:
+          TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TAP_GITHUB_TOKEN}" ]; then
+            echo "TAP_GITHUB_TOKEN secret is not configured; skipping automated Homebrew tap and Scoop bucket sync."
+            exit 0
+          fi
+
+          VERSION="${TAG#v}"
+          GH_TOKEN="${TAP_GITHUB_TOKEN}" gh release download "${TAG}" -p SHA256SUMS.txt --repo DTA563/Tattle --output /tmp/SHA256SUMS.txt --clobber
+
+          read_sha() {
+            awk -v f="$1" '$2 == f { print $1 }' /tmp/SHA256SUMS.txt
+          }
+
+          MAC_ARM_SHA="$(read_sha "tattle-${TAG}-aarch64-apple-darwin.tar.gz")"
+          LINUX_ARM_SHA="$(read_sha "tattle-${TAG}-aarch64-unknown-linux-gnu.tar.gz")"
+          LINUX_X64_SHA="$(read_sha "tattle-${TAG}-x86_64-unknown-linux-gnu.tar.gz")"
+          WIN_X64_SHA="$(read_sha "tattle-${TAG}-x86_64-pc-windows-msvc.zip")"
+
+          test -n "${MAC_ARM_SHA}"
+          test -n "${LINUX_ARM_SHA}"
+          test -n "${LINUX_X64_SHA}"
+          test -n "${WIN_X64_SHA}"
+
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git clone "https://x-access-token:${TAP_GITHUB_TOKEN}@github.com/DTA563/homebrew-tap.git" /tmp/homebrew-tap
+          cat > /tmp/homebrew-tap/Formula/tattle.rb <<EOF
+          class Tattle < Formula
+            desc "Lightweight CLI that traces package installs and scripts for suspicious behavior"
+            homepage "https://github.com/DTA563/Tattle"
+            version "${VERSION}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/DTA563/Tattle/releases/download/${TAG}/tattle-${TAG}-aarch64-apple-darwin.tar.gz"
+                sha256 "${MAC_ARM_SHA}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm? && Hardware::CPU.is_64_bit?
+                url "https://github.com/DTA563/Tattle/releases/download/${TAG}/tattle-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "${LINUX_ARM_SHA}"
+              elsif Hardware::CPU.intel?
+                url "https://github.com/DTA563/Tattle/releases/download/${TAG}/tattle-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${LINUX_X64_SHA}"
+              end
+            end
+
+            def install
+              libexec.install "tattle"
+              libexec.install "libtattle_macos_preload.dylib" if OS.mac?
+              libexec.install "libtattle_linux_env_preload.so" if OS.linux?
+              bin.write_exec_script libexec/"tattle"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/tattle --version")
+            end
+          end
+          EOF
+          git -C /tmp/homebrew-tap add Formula/tattle.rb
+          if ! git -C /tmp/homebrew-tap diff --cached --quiet; then
+            git -C /tmp/homebrew-tap commit -m "chore(tattle): bump to ${TAG}"
+            git -C /tmp/homebrew-tap push origin main
+          fi
+
+          git clone "https://x-access-token:${TAP_GITHUB_TOKEN}@github.com/DTA563/scoop-bucket.git" /tmp/scoop-bucket
+          python3 - "${VERSION}" "${TAG}" "${WIN_X64_SHA}" <<'PY'
+          import json, sys
+          version, tag, sha = sys.argv[1], sys.argv[2], sys.argv[3]
+          path = "/tmp/scoop-bucket/bucket/tattle.json"
+          with open(path, "r", encoding="utf-8") as f:
+              data = json.load(f)
+          data["version"] = version
+          data["architecture"]["64bit"]["url"] = (
+              f"https://github.com/DTA563/Tattle/releases/download/{tag}/tattle-{tag}-x86_64-pc-windows-msvc.zip"
+          )
+          data["architecture"]["64bit"]["hash"] = sha
+          with open(path, "w", encoding="utf-8") as f:
+              json.dump(data, f, indent=2)
+              f.write("\n")
+          PY
+          git -C /tmp/scoop-bucket add bucket/tattle.json
+          if ! git -C /tmp/scoop-bucket diff --cached --quiet; then
+            git -C /tmp/scoop-bucket commit -m "chore(tattle): bump to ${TAG}"
+            git -C /tmp/scoop-bucket push origin main
+          fi

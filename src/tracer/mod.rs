@@ -158,6 +158,13 @@ pub(crate) fn locate_companion_lib(env_var: &str, file_name: &str) -> Option<Pat
         if let Some(found) = locate_companion_lib_from(&exe, file_name) {
             return Some(found);
         }
+        if let Ok(canon) = std::fs::canonicalize(&exe) {
+            if canon != exe {
+                if let Some(found) = locate_companion_lib_from(&canon, file_name) {
+                    return Some(found);
+                }
+            }
+        }
     }
 
     for base in [
@@ -212,5 +219,28 @@ mod tests {
         let fake_exe = nested_out.join("integration_test");
         let found = locate_companion_lib_from(&fake_exe, "libtattle_test.so");
         assert_eq!(found.as_deref(), Some(lib_path.as_path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn locates_companion_lib_through_canonicalized_symlink() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let libexec = tmp.path().join("libexec");
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&libexec).expect("libexec");
+        std::fs::create_dir_all(&bin).expect("bin");
+        let real_exe = libexec.join("tattle");
+        let real_lib = libexec.join("libtattle_test.so");
+        std::fs::write(&real_exe, b"bin").expect("exe");
+        std::fs::write(&real_lib, b"lib").expect("lib");
+        let link = bin.join("tattle");
+        std::os::unix::fs::symlink(&real_exe, &link).expect("symlink");
+
+        assert!(locate_companion_lib_from(&link, "libtattle_test.so").is_none());
+        let canon = std::fs::canonicalize(&link).expect("canonicalize");
+        assert_eq!(
+            locate_companion_lib_from(&canon, "libtattle_test.so").as_deref(),
+            Some(real_lib.as_path())
+        );
     }
 }

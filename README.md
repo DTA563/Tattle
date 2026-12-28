@@ -12,6 +12,16 @@ Run `npm install`, `pip install`, or any untrusted script under a microscope. Ta
 # Observe an npm install and print a summary report
 tattle run -- npm install
 
+# Detect ecosystem manifests and scaffold a starter .tattle.toml
+tattle init
+
+# Layer a built-in ecosystem preset (npm, pip, cargo, uv, go) without a config file
+tattle run --preset npm --strict -- npm install
+
+# Snapshot known-good behavior and only fail CI on new unexpected findings
+tattle run --save-baseline .tattle-baseline.json -- npm install
+tattle run --baseline .tattle-baseline.json --strict -- npm install
+
 # Strict mode: exit with code 1 if any secret or unexpected host is touched
 tattle run --policy .tattle.toml --strict -- pip install -r requirements.txt
 
@@ -66,25 +76,30 @@ Keep `tattle` alongside its platform library (`libtattle_linux_env_preload.so`, 
 
 ```yaml
 - name: Trace npm install with Tattle
-  uses: DTA563/Tattle@v0.4.0
+  uses: DTA563/Tattle@v0.5.0
   with:
     command: "npm install"
     policy: ".tattle.toml"
+    preset: "npm"
     strict: "true"
     sarif-out: "tattle-results.sarif"
 ```
 
-## Features (v0.4.0)
+## Features (v0.5.0)
 
 - **Cross-platform tracing without daemons:**
   - **Linux (x86_64 & aarch64):** `ptrace` tracer (no root required) with a classic BPF `SECCOMP_RET_TRACE` fast-path (opt out with `TATTLE_NO_SECCOMP=1`), following `fork`, `vfork`, `clone`, and `execve` across multi-threaded child processes with strict signal forwarding (`SIGCHLD`, `SIGPIPE`, etc.) and active syscall blocking (`EACCES` / `ECONNREFUSED`).
   - **Windows (x64):** Unprivileged PE IAT hooking DLL (`tattle_win_hook.dll`) over a multi-instance duplex named pipe with child propagation, Job Object cleanup, and optional elevated `--backend etw`.
   - **macOS (arm64):** Non-root Mach-O `__DATA,__interpose` dylib (`libtattle_macos_preload.dylib`) with ARM64-safe variadic `open`/`openat` shims, constructor readiness gating, SIP warnings for system binaries, and optional root `--backend fs-usage`.
-- **DNS-to-IP hostname correlation:** Parses RFC 1035 DNS wire responses (`A`, `AAAA`, and `CNAME` chains) on port 53, `systemd-resolved` varlink JSON over `AF_UNIX` (`/run/systemd/resolve/io.systemd.Resolve`), and system hosts files.
+- **Ecosystem policy presets & `tattle init`:** Run `tattle init` to auto-detect project manifests (`package.json`, `pnpm-lock.yaml`, `pyproject.toml`, `requirements.txt`, `uv.lock`, `Cargo.toml`, `go.mod`) and scaffold `.tattle.toml`, or pass `--preset npm|pip|cargo|uv|go` on `tattle run`.
+- **DNS & TLS ClientHello SNI correlation:** Parses RFC 1035 DNS wire responses (`A`, `AAAA`, and `CNAME` chains) on port 53, `systemd-resolved` varlink JSON over `AF_UNIX` (`/run/systemd/resolve/io.systemd.Resolve`), system hosts files, and TLS ClientHello SNI extensions on outbound TCP sockets (Linux `sendto`/`sendmsg`/`write` and Windows `send`/`WSASend`).
+- **Process ancestry & package attribution:** Displays root-to-child process chains (`npm -> sh -> node [postinstall: pkg]`) across terminal and SARIF output, reading npm, Cargo (`build.rs`), and pip build metadata.
+- **Portable behavior baselines:** Save known-good findings with `--save-baseline <path>` and suppress them on future runs with `--baseline <path>`. Paths normalize relative to CWD and home (`./`, `~/`) and network entries key by hostname and port so CDN IP rotation does not break CI.
 - **Environment variable auditing and scrubbing:** Flags sensitive key exposure (`execve` / root env) and runtime reads (`LD_PRELOAD` `getenv`/`secure_getenv` on Linux, hook shims on Windows/macOS) with optional `--scrub-env`.
 - **Interactive enforcement (`--interactive`):** Synchronous allow/deny gating that blocks denied file opens and network connects in real time and can persist approvals directly to `.tattle.toml`.
 - **Policy engine (`.tattle.toml`):** Auto-discovers `./.tattle.toml` or loads `--policy <path>` with workspace write rules, `deny_read` / `allow_read` glob overrides, exact and wildcard hosts (`*.npmjs.org`, `pypi.org`, `crates.io`), CIDR allowlists, process ignores, and `[env]` rules.
 - **Structured CI exports:** Versioned JSON trace export (`--json-out`) and SARIF v2.1.0 output (`--sarif-out`) with stable rule IDs (`TATTLE001` through `TATTLE005`).
+- **Release distribution automation:** Tagged releases publish archives for all 4 targets plus `SHA256SUMS.txt`, and optionally sync `DTA563/homebrew-tap` and `DTA563/scoop-bucket` when `TAP_GITHUB_TOKEN` is set in repository secrets.
 
 ## Example Output
 
@@ -109,9 +124,9 @@ Verdict: 3 FLAGGED EVENTS | Exit Code: 1 (strict mode)
 
 | Platform | Default Backend | Optional Backend | Status |
 | :--- | :--- | :--- | :--- |
-| Linux (x86_64 & aarch64) | `ptrace` + `seccomp-bpf` (no root) | `--audit-env` (`LD_PRELOAD` shim) | Supported (v0.4.0) |
-| Windows (x64) | `win-shim` (IAT hook DLL, no admin) | `--backend etw` (admin) | Supported (v0.4.0) |
-| macOS (arm64) | `macos-shim` (`__DATA,__interpose`, no root) | `--backend fs-usage` (root) | Supported (v0.4.0) |
+| Linux (x86_64 & aarch64) | `ptrace` + `seccomp-bpf` (no root) | `--audit-env` (`LD_PRELOAD` shim) | Supported (v0.5.0) |
+| Windows (x64) | `win-shim` (IAT hook DLL, no admin) | `--backend etw` (admin) | Supported (v0.5.0) |
+| macOS (arm64) | `macos-shim` (`__DATA,__interpose`, no root) | `--backend fs-usage` (root) | Supported (v0.5.0) |
 
 ## Note on macOS System Integrity Protection (SIP)
 

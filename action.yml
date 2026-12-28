@@ -14,6 +14,14 @@ inputs:
     description: Optional path to a .tattle.toml policy file.
     required: false
     default: ""
+  preset:
+    description: Optional ecosystem preset to layer onto policy (npm, pip, cargo, uv, go).
+    required: false
+    default: ""
+  baseline:
+    description: Optional path to a behavior baseline JSON file.
+    required: false
+    default: ""
   strict:
     description: Exit with code 1 when any flagged event is detected.
     required: false
@@ -35,9 +43,9 @@ inputs:
     required: false
     default: ""
   version:
-    description: Tattle release tag to download (for example, "v0.4.0").
+    description: Tattle release tag to download (for example, "v0.5.0").
     required: false
-    default: "v0.4.0"
+    default: "v0.5.0"
 
 outputs:
   exit-code:
@@ -126,6 +134,8 @@ runs:
         TATTLE_BIN: ${{ steps.install.outputs.bin }}
         TATTLE_CMD: ${{ inputs.command }}
         TATTLE_POLICY: ${{ inputs.policy }}
+        TATTLE_PRESET: ${{ inputs.preset }}
+        TATTLE_BASELINE: ${{ inputs.baseline }}
         TATTLE_STRICT: ${{ inputs.strict }}
         TATTLE_AUDIT_ENV: ${{ inputs.audit-env }}
         TATTLE_SCRUB_ENV: ${{ inputs.scrub-env }}
@@ -136,6 +146,12 @@ runs:
         ARGS=("run")
         if [ -n "${TATTLE_POLICY}" ]; then
           ARGS+=("--policy" "${TATTLE_POLICY}")
+        fi
+        if [ -n "${TATTLE_PRESET}" ]; then
+          ARGS+=("--preset" "${TATTLE_PRESET}")
+        fi
+        if [ -n "${TATTLE_BASELINE}" ]; then
+          ARGS+=("--baseline" "${TATTLE_BASELINE}")
         fi
         if [ "${TATTLE_STRICT}" = "true" ]; then
           ARGS+=("--strict")
