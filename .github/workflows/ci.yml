@@ -127,3 +127,14 @@ jobs:
 
       - name: Run tests (including live Windows IAT hook integration tests)
         run: cargo test --workspace --verbose
+
+  deny:
+    name: Supply-chain audit (cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
