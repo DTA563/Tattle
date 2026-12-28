@@ -9,7 +9,7 @@ resolver = "2"
 
 [package]
 name = "tattle"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.75"
 license = "MIT"
@@ -19,7 +19,7 @@ homepage = "https://github.com/DTA563/Tattle"
 readme = "README.md"
 keywords = ["security", "supply-chain", "ptrace", "cli", "tracing"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = ["packaging/*", ".github/*", "benches/*"]
+exclude = ["packaging/*", ".github/*", "benches/*", "assets/*"]
 
 [dependencies]
 anyhow = "1"

@@ -43,9 +43,9 @@ inputs:
     required: false
     default: ""
   version:
-    description: Tattle release tag to download (for example, "v0.5.0").
+    description: Tattle release tag to download (for example, "v0.6.0").
     required: false
-    default: "v0.5.0"
+    default: "v0.6.0"
 
 outputs:
   exit-code:
