@@ -1,12 +1,12 @@
 {
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Lightweight CLI that traces package installs and scripts to catch secret file reads, unexpected file writes, and suspicious network connections.",
   "homepage": "https://github.com/DTA563/Tattle",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/DTA563/Tattle/releases/download/v0.5.0/tattle-v0.5.0-x86_64-pc-windows-msvc.zip",
-      "hash": "423ab4851274e37ec9be315e8eaf6d0207997446ac9c8db36ba6c5a8e8e7cbbb"
+      "url": "https://github.com/DTA563/Tattle/releases/download/v0.6.0/tattle-v0.6.0-x86_64-pc-windows-msvc.zip",
+      "hash": "e96043fc4ae6aa9c8725c52cdebd5552aa0d0a846ce044d43ce2f5e6ac636a21"
     }
   },
   "bin": "tattle.exe",
