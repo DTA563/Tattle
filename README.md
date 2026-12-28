@@ -40,9 +40,19 @@ Download the archive for your platform from [GitHub Releases](https://github.com
 cargo binstall tattle
 ```
 
-### Homebrew (macOS) & Scoop (Windows)
+### Homebrew (macOS & Linux)
 
-Template manifests live under `packaging/homebrew/tattle.rb` and `packaging/scoop/tattle.json` (ready to point at a tap or bucket after updating the release SHA-256 hash).
+```bash
+brew tap DTA563/tap
+brew install tattle
+```
+
+### Scoop (Windows)
+
+```powershell
+scoop bucket add dta563 https://github.com/DTA563/scoop-bucket
+scoop install dta563/tattle
+```
 
 ### From Source
 
