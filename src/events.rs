@@ -302,9 +302,6 @@ mod tests {
             format_process_chain("node [postinstall: evil-pkg]", &chain),
             "npm -> sh -> node [postinstall: evil-pkg]"
         );
-        assert_eq!(
-            format_process_chain("node", &["node".to_string()]),
-            "node"
-        );
+        assert_eq!(format_process_chain("node", &["node".to_string()]), "node");
     }
 }

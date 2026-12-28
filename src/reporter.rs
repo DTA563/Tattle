@@ -2,7 +2,9 @@ use std::io::IsTerminal;
 
 use owo_colors::OwoColorize;
 
-use crate::events::{format_process_chain, Disposition, EvaluatedFinding, FindingKind, TraceSummary};
+use crate::events::{
+    format_process_chain, Disposition, EvaluatedFinding, FindingKind, TraceSummary,
+};
 
 const DIVIDER: &str =
     "───────────────────────────────────────────────────────────────────────────────";
@@ -97,7 +99,10 @@ pub fn render_terminal_report(
                 .map(|d| format!(", {d}"))
                 .unwrap_or_default();
             let actor = format_process_chain(&f.process_label, &f.ancestry);
-            let line = format!("  • {}{}  (read by: {actor}{detail})", f.target, count_suffix);
+            let line = format!(
+                "  • {}{}  (read by: {actor}{detail})",
+                f.target, count_suffix
+            );
             let tag = finding_tag_label(f, opts.use_color);
             out.push_str(&format!("{line}  {tag}\n"));
         }

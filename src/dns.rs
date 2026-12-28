@@ -737,7 +737,9 @@ nameserver 8.8.8.8
             Some("registry.npmjs.org".to_string())
         );
         assert!(parse_tls_client_hello_sni(&hello[..20]).is_none());
-        assert!(parse_tls_client_hello_sni(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n").is_none());
+        assert!(
+            parse_tls_client_hello_sni(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n").is_none()
+        );
 
         let ip_sni = build_tls_client_hello("104.16.25.34");
         assert!(parse_tls_client_hello_sni(&ip_sni).is_none());
