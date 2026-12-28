@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::presets::PolicyPreset;
+
 #[derive(Parser, Debug, PartialEq, Eq)]
 #[command(
     name = "tattle",
@@ -17,6 +19,23 @@ pub struct Cli {
 pub enum Commands {
     /// Execute a command under behavior tracing and report suspicious activity.
     Run(RunArgs),
+    /// Inspect the current directory and generate a starter .tattle.toml policy file.
+    Init(InitArgs),
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub struct InitArgs {
+    /// Ecosystem presets to include (repeatable: npm, pip, cargo, uv, go).
+    #[arg(long = "preset", value_enum)]
+    pub presets: Vec<PolicyPreset>,
+
+    /// Output path for the generated policy file.
+    #[arg(long, default_value = ".tattle.toml")]
+    pub output: PathBuf,
+
+    /// Overwrite the output file if it already exists.
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Args, Debug, PartialEq, Eq)]
@@ -24,6 +43,18 @@ pub struct RunArgs {
     /// Path to a .tattle.toml policy file.
     #[arg(long)]
     pub policy: Option<PathBuf>,
+
+    /// Apply built-in ecosystem policy presets (repeatable: npm, pip, cargo, uv, go).
+    #[arg(long = "preset", value_enum)]
+    pub presets: Vec<PolicyPreset>,
+
+    /// Path to a behavior baseline JSON file to suppress known-good flagged findings.
+    #[arg(long)]
+    pub baseline: Option<PathBuf>,
+
+    /// Save current flagged findings as a portable behavior baseline JSON file.
+    #[arg(long)]
+    pub save_baseline: Option<PathBuf>,
 
     /// Exit with status code 1 if any flagged event is detected.
     #[arg(long)]
@@ -69,6 +100,12 @@ mod tests {
             "run",
             "--policy",
             ".tattle.toml",
+            "--preset",
+            "npm",
+            "--baseline",
+            "base.json",
+            "--save-baseline",
+            "new-base.json",
             "--strict",
             "--json-out",
             "trace.json",
@@ -80,11 +117,39 @@ mod tests {
         ])
         .expect("parse should succeed");
 
-        let Commands::Run(args) = cli.command;
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run subcommand");
+        };
         assert_eq!(args.policy, Some(PathBuf::from(".tattle.toml")));
+        assert_eq!(args.presets, vec![PolicyPreset::Npm]);
+        assert_eq!(args.baseline, Some(PathBuf::from("base.json")));
+        assert_eq!(args.save_baseline, Some(PathBuf::from("new-base.json")));
         assert!(args.strict);
         assert_eq!(args.json_out, Some(PathBuf::from("trace.json")));
         assert_eq!(args.sarif_out, Some(PathBuf::from("results.sarif")));
         assert_eq!(args.cmd, vec!["npm", "install"]);
+    }
+
+    #[test]
+    fn parses_init_command_with_presets() {
+        let cli = Cli::try_parse_from([
+            "tattle",
+            "init",
+            "--preset",
+            "npm",
+            "--preset",
+            "cargo",
+            "--output",
+            "custom.toml",
+            "--force",
+        ])
+        .expect("parse init should succeed");
+
+        let Commands::Init(args) = cli.command else {
+            panic!("expected init subcommand");
+        };
+        assert_eq!(args.presets, vec![PolicyPreset::Npm, PolicyPreset::Cargo]);
+        assert_eq!(args.output, PathBuf::from("custom.toml"));
+        assert!(args.force);
     }
 }

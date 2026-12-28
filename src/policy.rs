@@ -212,14 +212,49 @@ impl Policy {
 
     /// Load an explicit policy path, auto-discover `<cwd>/.tattle.toml`, or fall back to defaults.
     pub fn load_or_default(explicit: Option<&Path>, cwd: &Path) -> Result<Self> {
-        if let Some(path) = explicit {
-            return Self::load_from_path(path);
+        Self::load_with_presets(explicit, cwd, &[])
+    }
+
+    /// Load policy from explicit path, `<cwd>/.tattle.toml`, or defaults, then layer presets.
+    pub fn load_with_presets(
+        explicit: Option<&Path>,
+        cwd: &Path,
+        presets: &[crate::presets::PolicyPreset],
+    ) -> Result<Self> {
+        let (mut config, base_dir) = if let Some(path) = explicit {
+            let raw = std::fs::read_to_string(path)
+                .with_context(|| format!("failed to read policy file {}", path.display()))?;
+            let cfg: PolicyConfig = toml::from_str(&raw)
+                .with_context(|| format!("failed to parse TOML policy file {}", path.display()))?;
+            let base = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf);
+            (cfg, base)
+        } else {
+            let discovered = cwd.join(".tattle.toml");
+            if discovered.is_file() {
+                let raw = std::fs::read_to_string(&discovered).with_context(|| {
+                    format!("failed to read policy file {}", discovered.display())
+                })?;
+                let cfg: PolicyConfig = toml::from_str(&raw).with_context(|| {
+                    format!("failed to parse TOML policy file {}", discovered.display())
+                })?;
+                let base = discovered
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf);
+                (cfg, base)
+            } else {
+                (PolicyConfig::default(), None)
+            }
+        };
+
+        if !presets.is_empty() {
+            config = crate::presets::build_policy_config_with_presets(config, presets);
         }
-        let discovered = cwd.join(".tattle.toml");
-        if discovered.is_file() {
-            return Self::load_from_path(&discovered);
-        }
-        Self::default_policy()
+
+        Self::from_config_with_cwd(config, base_dir.as_deref())
     }
 
     pub fn match_deny_read(&self, normalized_slash: &str) -> Option<&str> {

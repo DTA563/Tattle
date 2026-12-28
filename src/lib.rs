@@ -6,5 +6,6 @@ pub mod export;
 pub mod interactive;
 pub mod normalizer;
 pub mod policy;
+pub mod presets;
 pub mod reporter;
 pub mod tracer;

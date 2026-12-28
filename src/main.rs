@@ -1,11 +1,12 @@
 use std::process::ExitCode;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::Parser;
-use tattle::cli::{Cli, Commands, RunArgs};
+use tattle::cli::{Cli, Commands, InitArgs, RunArgs};
 use tattle::export::{json::write_json_report, sarif::write_sarif_report};
 use tattle::interactive::InteractiveGate;
 use tattle::policy::Policy;
+use tattle::presets::{detect_presets, render_init_toml};
 use tattle::reporter::{count_flagged, render_terminal_report, ReportOptions};
 use tattle::tracer::{default_tracer, TracerConfig};
 
@@ -23,12 +24,58 @@ fn try_main() -> Result<i32> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Run(args) => run_command(args),
+        Commands::Init(args) => init_command(args),
     }
+}
+
+fn init_command(args: InitArgs) -> Result<i32> {
+    let cwd = std::env::current_dir()?;
+    let output = if args.output.is_absolute() {
+        args.output
+    } else {
+        cwd.join(&args.output)
+    };
+
+    if output.exists() && !args.force {
+        bail!(
+            "{} already exists (re-run with --force to overwrite)",
+            output.display()
+        );
+    }
+
+    let presets = if args.presets.is_empty() {
+        detect_presets(&cwd)
+    } else {
+        args.presets
+    };
+
+    let content = render_init_toml(&presets)?;
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(&output, content)?;
+
+    if presets.is_empty() {
+        println!(
+            "Created {} with the default Tattle policy.",
+            output.display()
+        );
+    } else {
+        let names: Vec<&str> = presets.iter().map(|p| p.as_str()).collect();
+        println!(
+            "Created {} with presets: {}",
+            output.display(),
+            names.join(", ")
+        );
+    }
+    Ok(0)
 }
 
 fn run_command(args: RunArgs) -> Result<i32> {
     let cwd = std::env::current_dir()?;
-    let policy = Policy::load_or_default(args.policy.as_deref(), &cwd)?;
+    let policy = Policy::load_with_presets(args.policy.as_deref(), &cwd, &args.presets)?;
 
     let mut config = TracerConfig::new(args.cmd.clone(), cwd.clone());
     config.backend = args.backend.clone();
