@@ -6,7 +6,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/DTA563/Tattle/releases/download/v0.4.0/tattle-v0.4.0-x86_64-pc-windows-msvc.zip",
-      "hash": "REPLACE_WITH_SHA256_FROM_RELEASE"
+      "hash": "d5b57f4b1661beaa41990d2ed15ae2edc226f3c2c0c49b17197d23c824062c66"
     }
   },
   "bin": "tattle.exe",

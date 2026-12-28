@@ -5,8 +5,7 @@ class Tattle < Formula
   license "MIT"
 
   url "https://github.com/DTA563/Tattle/releases/download/v0.4.0/tattle-v0.4.0-aarch64-apple-darwin.tar.gz"
-  # Replace with the matching sha256 from SHA256SUMS.txt after release publication.
-  sha256 "REPLACE_WITH_SHA256_FROM_RELEASE"
+  sha256 "5de22f66d2a569a481322473e8d45cd3eb9d405c78f663e3050d42c6e9e06f0d"
 
   def install
     libexec.install "tattle", "libtattle_macos_preload.dylib"
