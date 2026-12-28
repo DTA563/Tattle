@@ -11,6 +11,7 @@ pub struct ReportOptions {
     pub strict: bool,
     pub exit_code: i32,
     pub use_color: bool,
+    pub baselined_count: usize,
 }
 
 impl ReportOptions {
@@ -21,7 +22,13 @@ impl ReportOptions {
             strict,
             exit_code,
             use_color,
+            baselined_count: 0,
         }
+    }
+
+    pub fn with_baselined(mut self, count: usize) -> Self {
+        self.baselined_count = count;
+        self
     }
 }
 
@@ -91,7 +98,7 @@ pub fn render_terminal_report(
                 .unwrap_or_default();
             let actor = format_process_chain(&f.process_label, &f.ancestry);
             let line = format!("  • {}{}  (read by: {actor}{detail})", f.target, count_suffix);
-            let tag = tag_label(f.disposition, opts.use_color);
+            let tag = finding_tag_label(f, opts.use_color);
             out.push_str(&format!("{line}  {tag}\n"));
         }
         out.push('\n');
@@ -117,7 +124,7 @@ pub fn render_terminal_report(
             } else {
                 String::new()
             };
-            let tag = tag_label(f.disposition, opts.use_color);
+            let tag = finding_tag_label(f, opts.use_color);
             out.push_str(&format!(
                 "  • {}{}{detail}{by_suffix}  {tag}\n",
                 f.target, count_suffix
@@ -134,7 +141,7 @@ pub fn render_terminal_report(
         for f in writes {
             let count_suffix = count_suffix(f.count);
             let actor = format_process_chain(&f.process_label, &f.ancestry);
-            let tag = tag_label(f.disposition, opts.use_color);
+            let tag = finding_tag_label(f, opts.use_color);
             out.push_str(&format!(
                 "  • {}{}  (written by: {actor})  {tag}\n",
                 f.target, count_suffix
@@ -151,7 +158,7 @@ pub fn render_terminal_report(
         for f in deletes {
             let count_suffix = count_suffix(f.count);
             let actor = format_process_chain(&f.process_label, &f.ancestry);
-            let tag = tag_label(f.disposition, opts.use_color);
+            let tag = finding_tag_label(f, opts.use_color);
             out.push_str(&format!(
                 "  • {}{}  (deleted by: {actor})  {tag}\n",
                 f.target, count_suffix
@@ -168,7 +175,7 @@ pub fn render_terminal_report(
         for f in env_access {
             let count_suffix = count_suffix(f.count);
             let actor = format_process_chain(&f.process_label, &f.ancestry);
-            let tag = tag_label(f.disposition, opts.use_color);
+            let tag = finding_tag_label(f, opts.use_color);
             out.push_str(&format!(
                 "  • {}{}  (accessed by: {actor})  {tag}\n",
                 f.target, count_suffix
@@ -189,8 +196,13 @@ pub fn render_terminal_report(
         "FLAGGED EVENTS"
     };
     let mode_suffix = if opts.strict { " (strict mode)" } else { "" };
+    let baselined_suffix = if opts.baselined_count > 0 {
+        format!(" ({} baselined)", opts.baselined_count)
+    } else {
+        String::new()
+    };
     let verdict = format!(
-        "Verdict: {flagged} {event_word} | Exit Code: {}{mode_suffix}",
+        "Verdict: {flagged} {event_word}{baselined_suffix} | Exit Code: {}{mode_suffix}",
         opts.exit_code
     );
     if opts.use_color {
@@ -212,6 +224,17 @@ fn section_title(title: &str, use_color: bool) -> String {
     } else {
         format!("{title}\n")
     }
+}
+
+fn finding_tag_label(finding: &EvaluatedFinding, use_color: bool) -> String {
+    if finding.disposition == Disposition::Allowed && finding.rule.as_deref() == Some("baseline") {
+        return if use_color {
+            "[BASELINED]".cyan().to_string()
+        } else {
+            "[BASELINED]".to_string()
+        };
+    }
+    tag_label(finding.disposition, use_color)
 }
 
 fn tag_label(disposition: Disposition, use_color: bool) -> String {

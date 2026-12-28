@@ -1,3 +1,4 @@
+pub mod baseline;
 pub mod cli;
 pub mod dns;
 pub mod env_audit;

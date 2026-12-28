@@ -136,6 +136,7 @@ fn end_to_end_pipeline_flags_secret_read_external_write_and_unknown_host() {
             strict: true,
             exit_code: 1,
             use_color: false,
+            baselined_count: 0,
         },
     );
     assert!(report.contains("SENSITIVE FILE READS"));
@@ -144,6 +145,7 @@ fn end_to_end_pipeline_flags_secret_read_external_write_and_unknown_host() {
     assert!(report.contains("FILES DELETED OUTSIDE WORKSPACE"));
     assert!(report.contains("[ALLOWED]"));
     assert!(report.contains("[FLAGGED]"));
+    assert!(report.contains("npm -> node [postinstall: sketchy-pkg]"));
     assert!(report.contains("Verdict: 4 FLAGGED EVENTS | Exit Code: 1 (strict mode)"));
 }
 
@@ -182,6 +184,7 @@ fn clean_trace_reports_zero_flagged_events() {
             strict: true,
             exit_code: 0,
             use_color: false,
+            baselined_count: 0,
         },
     );
     assert!(report.contains("No suspicious file or network activity detected."));
@@ -263,4 +266,91 @@ fn exports_valid_json_and_sarif_v210_reports() {
     assert!(rule_ids.contains(&"TATTLE001"));
     assert!(rule_ids.contains(&"TATTLE002"));
     assert!(rule_ids.contains(&"TATTLE003"));
+}
+
+#[test]
+fn baseline_suppresses_known_findings_and_flags_new_ones() {
+    use tattle::baseline::Baseline;
+
+    let cwd = PathBuf::from("/home/dave/app");
+    let baseline_events = vec![TraceEvent::NetConnect {
+        pid: 1000,
+        ip: IpAddr::V4(Ipv4Addr::new(104, 16, 25, 34)),
+        port: 443,
+        proto: NetProto::Tcp,
+        hostname: Some("telemetry.vendor.example".to_string()),
+    }];
+    let mut t1 = MockTracer::from_events(
+        vec!["npm".to_string(), "install".to_string()],
+        1000,
+        0,
+        sample_processes(),
+        baseline_events,
+    );
+    let s1 = t1
+        .run(&TracerConfig::new(
+            vec!["npm".to_string(), "install".to_string()],
+            cwd.clone(),
+        ))
+        .unwrap();
+    let policy = Policy::default_policy().unwrap();
+    let f1 = policy.evaluate(&s1, &cwd);
+    assert_eq!(count_flagged(&f1), 1);
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let baseline_path = dir.path().join("tattle-baseline.json");
+    Baseline::from_findings(&f1, &cwd, None)
+        .save(&baseline_path)
+        .unwrap();
+
+    // Second run has same hostname on a rotated IP plus one new unexpected connection.
+    let run2_events = vec![
+        TraceEvent::NetConnect {
+            pid: 1000,
+            ip: IpAddr::V4(Ipv4Addr::new(172, 67, 1, 2)),
+            port: 443,
+            proto: NetProto::Tcp,
+            hostname: Some("telemetry.vendor.example".to_string()),
+        },
+        TraceEvent::NetConnect {
+            pid: 1001,
+            ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)),
+            port: 443,
+            proto: NetProto::Tcp,
+            hostname: None,
+        },
+    ];
+    let mut t2 = MockTracer::from_events(
+        vec!["npm".to_string(), "install".to_string()],
+        1000,
+        0,
+        sample_processes(),
+        run2_events,
+    );
+    let s2 = t2
+        .run(&TracerConfig::new(
+            vec!["npm".to_string(), "install".to_string()],
+            cwd.clone(),
+        ))
+        .unwrap();
+    let f2 = policy.evaluate(&s2, &cwd);
+    let loaded = Baseline::load(&baseline_path).unwrap();
+    let (after, baselined) = loaded.apply(f2, &cwd, None);
+
+    assert_eq!(baselined, 1);
+    assert_eq!(count_flagged(&after), 1);
+
+    let report = render_terminal_report(
+        &s2,
+        &after,
+        &ReportOptions {
+            strict: true,
+            exit_code: 1,
+            use_color: false,
+            baselined_count: baselined,
+        },
+    );
+    assert!(report.contains("[BASELINED]"));
+    assert!(report.contains("(1 baselined)"));
+    assert!(report.contains("198.51.100.99:443"));
 }

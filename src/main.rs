@@ -2,6 +2,7 @@ use std::process::ExitCode;
 
 use anyhow::{bail, Result};
 use clap::Parser;
+use tattle::baseline::Baseline;
 use tattle::cli::{Cli, Commands, InitArgs, RunArgs};
 use tattle::export::{json::write_json_report, sarif::write_sarif_report};
 use tattle::interactive::InteractiveGate;
@@ -89,7 +90,26 @@ fn run_command(args: RunArgs) -> Result<i32> {
 
     let mut tracer = default_tracer(args.backend.as_deref())?;
     let summary = tracer.run(&config)?;
-    let findings = policy.evaluate(&summary, &cwd);
+    let mut findings = policy.evaluate(&summary, &cwd);
+
+    if let Some(save_path) = &args.save_baseline {
+        let baseline = Baseline::from_findings(&findings, &cwd, policy.home_dir());
+        baseline.save(save_path)?;
+        eprintln!(
+            "tattle: saved baseline ({} entries) to {}",
+            baseline.entries.len(),
+            save_path.display()
+        );
+    }
+
+    let mut baselined_count = 0usize;
+    if let Some(baseline_path) = &args.baseline {
+        let baseline = Baseline::load(baseline_path)?;
+        let (updated, count) = baseline.apply(findings, &cwd, policy.home_dir());
+        findings = updated;
+        baselined_count = count;
+    }
+
     let flagged = count_flagged(&findings);
 
     let final_exit = if args.strict && flagged > 0 {
@@ -101,7 +121,7 @@ fn run_command(args: RunArgs) -> Result<i32> {
     let report = render_terminal_report(
         &summary,
         &findings,
-        &ReportOptions::for_terminal(args.strict, final_exit),
+        &ReportOptions::for_terminal(args.strict, final_exit).with_baselined(baselined_count),
     );
     print!("{report}");
 
